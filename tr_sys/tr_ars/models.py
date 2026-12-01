@@ -35,7 +35,7 @@ class Agent(ARSModel):
     contact = models.EmailField(null=True)
     registered = models.DateTimeField(default=timezone.now)
     updated = models.DateTimeField(auto_now=True)
-        
+
     def __str__(self):
         return 'agent{name:%s, uri:%s}' % (self.name, self.uri)
 
@@ -83,7 +83,7 @@ class Message(ARSModel):
         ('W', 'Waiting'),
         ('U', 'Unknown')
     )
-    
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False, db_index=True)
     name = models.SlugField('Message name', null=False)
     code = models.PositiveSmallIntegerField('HTTP status code',
@@ -99,6 +99,7 @@ class Message(ARSModel):
     result_count = models.IntegerField(null=True, default=None)
     result_stat = models.JSONField(null=True)
     retain = models.BooleanField('flag to retain data', default=False)
+    # merge_semaphore is no longer used but is left here to prevent migration woes
     merge_semaphore=models.BooleanField('flag to indicate that merging is currently in progress',default=False)
     merged_version = models.ForeignKey('self', related_name="version_merged",null=True, blank=True,
                                      on_delete=models.CASCADE)
@@ -208,7 +209,7 @@ class Message(ARSModel):
                                 logger.info("✅ Parsed dict keys: %s; message keys: %s", list(original_data.keys()), list(message.keys()))
                             else:
                                 logger.warning("'message' is not a dict. Top-level keys: %s", list(original_data.keys()))
-            
+
                             total_time = t.time() - start
                             logging.info(f"TOTAL TIME TAKEN for agent {self.actor.agent.name} to decompress: {total_time:.2f} seconds")
                             return original_data

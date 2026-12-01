@@ -6,8 +6,8 @@ exercise only the retry/backoff decision logic. Celery's eager mode re-executes
 retries synchronously (Task.apply resubmits on Retry), so contention scenarios
 run their full retry budget inline and we can assert exact attempt counts.
 
-The row-lock tests fake a locked row by having the locking query return nothing.
-SQLite ignores select_for_update, so real lock contention needs a MySQL run.
+The parent's row lock is the merge lock. The tests fake a locked row by having the locking
+query return nothing. SQLite ignores select_for_update, so real lock contention needs a MySQL run.
 """
 from contextlib import nullcontext
 from unittest.mock import patch, MagicMock
@@ -25,7 +25,6 @@ TASK_ARGS = ("parent-pk-1", {"knowledge_graph": {}}, "ara-test")
 @pytest.fixture
 def mock_parent():
     parent = MagicMock()
-    parent.merge_semaphore = False
     parent.merged_versions_list = []
     return parent
 
@@ -39,8 +38,6 @@ def merge_env(mock_parent):
     env = {"parent": mock_parent, "merged": merged}
     with patch.object(utils, "transaction") as txn, \
          patch.object(utils, "Message") as message_cls, \
-         patch.object(utils, "try_lock_merge", return_value=True) as try_lock, \
-         patch.object(utils, "unlock_merge") as unlock, \
          patch.object(utils, "merge_received", return_value=(merged, mock_parent, {})) as merge_received, \
          patch.object(utils, "post_process", return_value=(merged, 200, "D")) as post_process, \
          patch.object(utils, "record_error"), \
@@ -54,8 +51,7 @@ def merge_env(mock_parent):
         message_cls.objects.filter.return_value.exists.return_value = True
         message_cls.objects.filter.return_value.first.return_value = mock_parent
         message_cls.DoesNotExist = type("DoesNotExist", (Exception,), {})  # never raised here
-        env.update(try_lock=try_lock, unlock=unlock,
-                   merge_received=merge_received, post_process=post_process,
+        env.update(merge_received=merge_received, post_process=post_process,
                    locked_read=locked_read, message_cls=message_cls)
         yield env
 
@@ -77,52 +73,39 @@ def test_merge_task_is_routed_to_the_heavy_queue():
     assert app.conf.task_routes["merge-and-post-process"] == {"queue": "heavy"}
 
 
-def test_lock_contention_retries_then_succeeds(merge_env):
-    """A task that finds the merge lock held keeps retrying and merges once it frees up."""
-    merge_env["try_lock"].side_effect = [False, False, True]
-    result = utils.merge_and_post_process.apply(args=TASK_ARGS)
-    assert result.state == "SUCCESS"
-    assert merge_env["try_lock"].call_count == 3
-    merge_env["merge_received"].assert_called_once()
-    # the lock is only released by the attempt that took it
-    merge_env["unlock"].assert_called_once()
-
-
-def test_lock_exhaustion_fails_loudly_after_full_budget(merge_env, mock_parent):
-    """Budget exhaustion must fail (not silently return), after exactly the budgeted attempts."""
-    merge_env["try_lock"].return_value = False
-    result = utils.merge_and_post_process.apply(args=TASK_ARGS)
-    assert result.state == "FAILURE"
-    assert isinstance(result.result, MaxRetriesExceededError)
-    # initial attempt + MERGE_LOCK_MAX_RETRIES retries
-    assert merge_env["try_lock"].call_count == MERGE_LOCK_MAX_RETRIES + 1
-    merge_env["merge_received"].assert_not_called()
-    # a lock that was never taken must never be released
-    merge_env["unlock"].assert_not_called()
-    # exhaustion is surfaced to API consumers, not just logs
-    assert _failed_events(mock_parent)
-
-
-def test_busy_row_lock_is_contention_not_an_error(merge_env, mock_parent):
-    """A row a sibling merge has locked comes back as no row; the task retries without merging."""
+def test_lock_contention_retries_then_succeeds(merge_env, mock_parent):
+    """A row a sibling merge has locked comes back as no row; the task keeps retrying and merges
+    once the row frees up."""
     merge_env["locked_read"].side_effect = [None, None, mock_parent]
     result = utils.merge_and_post_process.apply(args=TASK_ARGS)
     assert result.state == "SUCCESS"
     assert merge_env["locked_read"].call_count == 3
-    # the flag is only checked once the row itself could be locked
-    merge_env["try_lock"].assert_called_once()
     merge_env["merge_received"].assert_called_once()
 
 
-def test_busy_row_lock_exhaustion_fails_loudly(merge_env, mock_parent):
+def test_lock_exhaustion_fails_loudly_after_full_budget(merge_env, mock_parent):
+    """Budget exhaustion must fail (not silently return), after exactly the budgeted attempts."""
     merge_env["locked_read"].return_value = None
     result = utils.merge_and_post_process.apply(args=TASK_ARGS)
     assert result.state == "FAILURE"
     assert isinstance(result.result, MaxRetriesExceededError)
+    # initial attempt + MERGE_LOCK_MAX_RETRIES retries
     assert merge_env["locked_read"].call_count == MERGE_LOCK_MAX_RETRIES + 1
-    merge_env["try_lock"].assert_not_called()
     merge_env["merge_received"].assert_not_called()
-    assert _failed_events(mock_parent)
+    # exhaustion is surfaced to API consumers, not just logs, and only once
+    assert _failed_events(mock_parent) == ["merged_version_failed"]
+
+
+def test_merge_flag_left_set_does_not_block_a_merge(merge_env, mock_parent):
+    """merge_semaphore is no longer the lock: a value left True by an older version is ignored
+    and never written."""
+    mock_parent.merge_semaphore = True
+    result = utils.merge_and_post_process.apply(args=TASK_ARGS)
+    assert result.state == "SUCCESS"
+    merge_env["merge_received"].assert_called_once()
+    assert mock_parent.merge_semaphore is True
+    for call in mock_parent.save.call_args_list:
+        assert "merge_semaphore" not in call.kwargs.get("update_fields", [])
 
 
 def test_missing_parent_is_skipped_without_retrying(merge_env):
@@ -132,7 +115,6 @@ def test_missing_parent_is_skipped_without_retrying(merge_env):
     result = utils.merge_and_post_process.apply(args=TASK_ARGS)
     assert result.state == "SUCCESS"
     merge_env["locked_read"].assert_called_once()
-    merge_env["try_lock"].assert_not_called()
     merge_env["merge_received"].assert_not_called()
 
 

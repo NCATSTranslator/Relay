@@ -734,37 +734,6 @@ def apply_ranker_fusion(mesg, data, incoming_agent_name=None, incoming_message=N
 
     return ranker_fusion.apply_weighted_rrf(data, ranker_results_by_source, weights, config["c_value"])
 
-# def lock_merge(message):
-#     pass
-#     if message.merge_semaphore is True:
-#         return True
-#     else:
-#         message.merge_semaphore=True
-#         message.save()
-#         return False
-def try_lock_merge(message: Message) -> bool:
-    """
-    Attempt to acquire the DB boolean lock (merge_semaphore) for this Message.
-    Return True if lock was acquired by this caller, False if already locked.
-    NOTE: caller must be inside a select_for_update() transaction to avoid races.
-    """
-    # If already locked by someone else -> fail to acquire
-    if message.merge_semaphore:
-        return False
-    # Acquire the lock and persist
-    message.merge_semaphore = True
-    message.save(update_fields=["merge_semaphore"])
-    return True
-
-def unlock_merge(message: Message) -> None:
-    """Release the DB boolean lock."""
-    try:
-        message.merge_semaphore = False
-        message.save(update_fields=["merge_semaphore"])
-    except Exception:
-        logging.exception("Failed to release merge_semaphore for message %s", getattr(message, "pk", "<unknown>"))
-        raise
-
 def notify_merge_failed(parent, parent_pk, agent_name, reason):
     """Tell subscribers that the merge of this agent's response was given up on. Never raises."""
     try:
@@ -786,9 +755,11 @@ def merge_and_post_process(self, parent_pk, message_to_merge, agent_name, error_
     """
     Safe merge & post-process task:
     - Runs on the `heavy` queue, whose worker concurrency limits how many merges run at once.
-    - Acquire DB boolean lock (inside a select_for_update atomic, SKIP LOCKED where the database has it)
-    - Do merge_received(), post_process() and notifications
-    - Always release DB boolean lock in finally
+    - Lock the parent's row (select_for_update, SKIP LOCKED where the database has it). The row lock
+      is the merge lock: it is held until the merge transaction ends, so one merge per parent runs at
+      a time, and the database releases it whether the transaction commits, rolls back or the worker dies.
+    - Do merge_received() inside that transaction, then post_process() and notifications after it
+    - The Message.merge_semaphore column is no longer used as a lock; its value is ignored.
 
     Retries:
     - Contention (the parent's merge lock is held) uses Celery's own counter, self.request.retries,
@@ -806,7 +777,6 @@ def merge_and_post_process(self, parent_pk, message_to_merge, agent_name, error_
     merged=None
     stats={}
     parent = None
-    locked = False
     task_span = trace.get_current_span()
     attempt = (getattr(self.request, "retries", 0) or 0) + 1
     outcome = "unknown"
@@ -832,17 +802,13 @@ def merge_and_post_process(self, parent_pk, message_to_merge, agent_name, error_
                     logging.info("Message %s does not exist. Skipping merge." % parent_pk)
                     return
                 lock_span.set_attribute("merge.lock.row_busy", parent is None)
-                if parent is None:
-                    # the row is locked by a merge in progress: same as finding the flag set
-                    lock_acquired = False
-                else:
-                    logging.info("the merge semaphore for agent %s is %s"% (agent_name, parent.merge_semaphore))
+                # no row here means another merge for this parent holds the row lock
+                lock_acquired = parent is not None
+                if lock_acquired:
                     # how many merges this parent has already absorbed, read off the row we just loaded
                     version_index = len(parent.merged_versions_list or [])
                     task_span.set_attribute("merge.version_index", version_index)
                     lock_span.set_attribute("merge.version_index", version_index)
-                    #try to acquire DB boolean lock
-                    lock_acquired = try_lock_merge(parent)
                 lock_span.set_attribute("merge.lock.acquired", lock_acquired)
                 task_span.set_attribute("merge.lock.acquired", lock_acquired)
             if not lock_acquired:
@@ -854,8 +820,6 @@ def merge_and_post_process(self, parent_pk, message_to_merge, agent_name, error_
                              agent_name, self.request.retries, delay)
                 # raise retry — requeues the task and frees the worker slot
                 raise self.retry(countdown=delay, max_retries=MERGE_LOCK_MAX_RETRIES)
-            else:
-                locked = True
             # Perform the merge and persist minimal durable state inside the transaction
             logging.info("Before merging for %s with parent PK: %s", agent_name, parent_pk)
             #merging
@@ -884,16 +848,8 @@ def merge_and_post_process(self, parent_pk, message_to_merge, agent_name, error_
             }
             parent.notify_subscribers(notification)
 
-        # At this point: transaction committed, merged + parent persisted.
-        # Release the DB boolean lock immediately so other merges can proceed.
-        if locked and parent is not None:
-            try:
-                unlock_merge(parent)
-                locked = False
-            except Exception as e:
-                logging.exception("Failed to release DB merge_semaphore for parent %s", parent_pk)
-                record_error(e)
-
+        # At this point: transaction committed, merged + parent persisted, and the row lock released,
+        # so the next merge for this parent can start while this one post-processes.
 
         logging.info('merged data for agent %s with pk %s is returned & ready to be preprocessed' % (agent_name, str(merged.id)))
         #post-process
@@ -956,13 +912,6 @@ def merge_and_post_process(self, parent_pk, message_to_merge, agent_name, error_
 
     finally:
         task_span.set_attribute("merge.outcome", outcome)
-        # Safety net: ensure DB boolean lock released if still held (should generally be False)
-        if locked and parent is not None:
-            try:
-                unlock_merge(parent)
-            except Exception as e:
-                logging.exception("Finalizer failed to unlock merge_semaphore for parent %s", parent_pk)
-                record_error(e)
 
     logging.info("[%s] 🏁 merge task finished", self.request.id)
     return
@@ -1698,9 +1647,8 @@ def merge_received(parent,message_to_merge, agent_name, counter=0):
         new_merged_message.code=202
         new_merged_message.save()
 
-        #Now that we're done, we unlock update the merged_version on the parent, unlock it, and save
+        #Now that we're done, we update the merged_version on the parent; the caller saves it
         parent.merged_version=new_merged_message
-        parent.merge_semaphore=False
         #Need to do this because JSONFields in Django can't have a default (of [] in this case).
         #So, it starts as None/null
         new_merged_message_id_string=str(new_merged_message.id)
@@ -1723,9 +1671,7 @@ def merge_received(parent,message_to_merge, agent_name, counter=0):
     except Exception as e:
         logging.exception("problem with merging for %s :" % agent_name)
         record_error(e)
-        #If anything goes wrong, we at least need to unlock the semaphore
         #TODO make some actual proper Exception handling here.
-        parent.merge_semaphore=False
         parent.save()
         logging.info("return  empty dict for merged results")
         return {}
