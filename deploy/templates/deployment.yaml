@@ -92,7 +92,7 @@ spec:
               value: {{ .Values.celeryworker.env.AES_MASTER_KEY | quote }}
             - name: CELERY_CONCURRENCY
               value: {{ .Values.celeryworker.env.CELERY_CONCURRENCY | quote }}
-            # Optional: merges allowed at once (heavy worker concurrency). Unset, the image default is 4.
+            # Optional: merges allowed at once (heavy worker concurrency). Unset, the image default is 8.
             - name: ARS_HEAVY_CONCURRENCY
               value: {{ .Values.celeryworker.env.ARS_HEAVY_CONCURRENCY | default "" | quote }}
             # Optional: a merge process is replaced after a task once its peak memory passes this (KiB).
