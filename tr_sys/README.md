@@ -38,7 +38,7 @@ Start Celery task queuing
 ensure that `USE_CELERY=True` in tr_sys/settings.py
 
 ```bash
-cd tr_sys; celery -A tr_sys worker -l info
+cd tr_sys; celery -A tr_sys worker -l info -Q celery,heavy
 ```
 
 Bring up the server

@@ -53,6 +53,11 @@ app.conf.update(
     task_publish_retry=True, #publishing task messages will be retried in the case of connection loss
     task_default_delivery_mode='persistent',
     task_create_missing_queues=True,  # ← This one ensures auto-creation with durability
+    # Merges go to their own queue. The worker that consumes it (config/start_celery.sh) has as many
+    # slots as merges we allow at once, so merges wait in the queue in arrival order instead of
+    # polling for a token. Every worker setup must consume `heavy` (-Q celery,heavy for a single worker).
+    # Set here rather than in settings.py because deployments replace settings.py.
+    task_routes={'merge-and-post-process': {'queue': 'heavy'}},
     worker_prefetch_multiplier=1,#Rabbit doesn’t dump a huge pile of messages onto workers
     worker_disable_prefetch=True,#reduce “workers reserving work they can’t start yet” which directly reduces “unacknowledged sitting around
     # useful for crash resilience,when you have task with long duration->
