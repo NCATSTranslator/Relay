@@ -765,6 +765,22 @@ def unlock_merge(message: Message) -> None:
         logging.exception("Failed to release merge_semaphore for message %s", getattr(message, "pk", "<unknown>"))
         raise
 
+def notify_merge_failed(parent, parent_pk, agent_name, reason):
+    """Tell subscribers that the merge of this agent's response was given up on. Never raises."""
+    try:
+        if parent is None:
+            parent = Message.objects.filter(pk=parent_pk).first()
+        if parent is not None:
+            parent.notify_subscribers({
+                "event_type": "merged_version_failed",
+                "agent_name": agent_name,
+                "reason": reason,
+                "merged_versions_list": parent.merged_versions_list if parent.merged_versions_list is not None else []
+            })
+    except Exception as notify_error:
+        logging.exception("Failed to notify subscribers of a failed merge (%s) for parent %s", reason, parent_pk)
+        record_error(notify_error)
+
 @shared_task(name="merge-and-post-process", bind=True, acks_late=True, max_retries=None)
 def merge_and_post_process(self, parent_pk, message_to_merge, agent_name, error_retries=0):
     """
@@ -913,19 +929,7 @@ def merge_and_post_process(self, parent_pk, message_to_merge, agent_name, error_
         logging.error("❌ Merge gave up after exhausting the retry budget for agent %s pk %s (retries=%s).",
                       agent_name, parent_pk, self.request.retries)
         # surface the failure to API consumers, not just logs/OTEL
-        try:
-            if parent is None:
-                parent = Message.objects.filter(pk=parent_pk).first()
-            if parent is not None:
-                parent.notify_subscribers({
-                    "event_type": "merged_version_failed",
-                    "agent_name": agent_name,
-                    "reason": "retry_budget_exhausted",
-                    "merged_versions_list": parent.merged_versions_list if parent.merged_versions_list is not None else []
-                })
-        except Exception as notify_error:
-            logging.exception("Failed to notify subscribers of merge retry exhaustion for parent %s", parent_pk)
-            record_error(notify_error)
+        notify_merge_failed(parent, parent_pk, agent_name, "retry_budget_exhausted")
         raise
 
     except Exception as e:
@@ -941,6 +945,9 @@ def merge_and_post_process(self, parent_pk, message_to_merge, agent_name, error_
         if error_retries >= MERGE_ERROR_MAX_RETRIES:
             logging.error("Merge for agent %s pk %s failed after %s error retries; giving up.",
                           agent_name, parent_pk, error_retries)
+            # Same event as running out of lock retries, so subscribers hear about either give-up.
+            # The parent is re-read: the copy in memory may list a merged version that was rolled back.
+            notify_merge_failed(None, parent_pk, agent_name, "error_retries_exhausted")
             raise
         delay = exp_backoff_with_jitter(error_retries)
         raise self.retry(

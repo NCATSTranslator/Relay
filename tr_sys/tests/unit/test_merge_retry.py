@@ -136,13 +136,15 @@ def test_missing_parent_is_skipped_without_retrying(merge_env):
     merge_env["merge_received"].assert_not_called()
 
 
-def test_error_retries_stop_at_cap(merge_env):
+def test_error_retries_stop_at_cap(merge_env, mock_parent):
     """A persistently failing merge is attempted exactly MERGE_ERROR_MAX_RETRIES + 1 times."""
     merge_env["merge_received"].side_effect = RuntimeError("boom")
     result = utils.merge_and_post_process.apply(args=TASK_ARGS)
     assert result.state == "FAILURE"
     assert isinstance(result.result, RuntimeError)
     assert merge_env["merge_received"].call_count == utils.MERGE_ERROR_MAX_RETRIES + 1
+    # subscribers are told once, when the last attempt gives up, not on every retry
+    assert _failed_events(mock_parent) == ["merged_version_failed"]
 
 
 def test_error_retry_recovers_after_transient_failure(merge_env, mock_parent):
