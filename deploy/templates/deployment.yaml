@@ -106,7 +106,7 @@ spec:
             - name: ARS_HEAVY_CONCURRENCY
               value: {{ .Values.celeryworker.env.ARS_HEAVY_CONCURRENCY | default "" | quote }}
             # Optional: a merge process is replaced after a task once its peak memory passes this (KiB).
-            # Unset, the image default is 2097152 (2 GiB); 0 turns it off.
+            # Unset, the image default is 1835008 (1.75 GiB); 0 turns it off.
             - name: ARS_HEAVY_MAX_MEMORY_PER_CHILD_KB
               value: {{ .Values.celeryworker.env.ARS_HEAVY_MAX_MEMORY_PER_CHILD_KB | default "" | quote }}
             - name : ANNOTATOR_QUERY_BACKEND
