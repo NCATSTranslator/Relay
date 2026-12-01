@@ -90,16 +90,6 @@ spec:
               value: {{ .Values.celeryworker.env.TR_ANNOTATOR | quote }}
             - name: AES_MASTER_KEY
               value: {{ .Values.celeryworker.env.AES_MASTER_KEY | quote }}
-            - name: REDIS_URL
-              value: {{ .Values.celeryworker.env.REDIS_URL | quote }}
-            - name: ARS_EXPENSIVE_LIMIT
-              value: {{ .Values.celeryworker.env.ARS_EXPENSIVE_LIMIT | quote }}
-            - name: ARS_EXPENSIVE_LEASE_MS
-              value: {{ .Values.celeryworker.env.ARS_EXPENSIVE_LEASE_MS | quote }}
-            - name: ARS_EXPENSIVE_RENEW_SEC
-              value: {{ .Values.celeryworker.env.ARS_EXPENSIVE_RENEW_SEC | quote }}
-            - name: ARS_EXPENSIVE_ZKEY
-              value: {{ .Values.celeryworker.env.ARS_EXPENSIVE_ZKEY | quote }}
             - name: CELERY_CONCURRENCY
               value: {{ .Values.celeryworker.env.CELERY_CONCURRENCY | quote }}
             # Optional: merges allowed at once (heavy worker concurrency). Unset, the image default is 4.
@@ -134,16 +124,6 @@ spec:
               mountPath: /etc/rabbitmq/rabbitmq.conf
               subPath: rabbitmq.conf
           {{- with .Values.rabbitmq.resources }}
-          resources:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
-
-        - name: redis
-          image: "{{ .Values.redis.image.repository }}:{{ .Values.redis.image.tag }}"
-          imagePullPolicy: {{ .Values.redis.image.PullPolicy }}
-          ports:
-            - containerPort: {{ .Values.redis.containerPort }}
-          {{- with .Values.redis.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
