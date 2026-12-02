@@ -346,6 +346,18 @@ def mergeDicts(dcurrent,dmerged):
         cv=dcurrent[key]
         if key in dmerged.keys():
             mv=dmerged[key]
+
+
+            if mv is None or isinstance(mv, str):
+                if isinstance(mv, str) and isinstance(cv, str) and mv == cv:
+                    continue
+
+            if is_missing(mv):
+                if not is_missing(cv):
+                    dmerged[key] = cv
+                continue
+
+
             if key == 'node_bindings':
                 cvv = [{node_key:node_value} for node_key, node_value in cv.items() if 'ids' in node_value]
                 mvv = [{node_key:node_value} for node_key, node_value in mv.items() if 'ids' in node_value]
@@ -401,11 +413,11 @@ def mergeDicts(dcurrent,dmerged):
                                 logging.error(e.__traceback__)
                                 count_error(e, "merge.attribute_errors")
 
-                return dmerged
+                continue
             #analyses are a special case in which we just append them at the result level
             elif key == 'analyses':
                 dmerged[key]=mv+cv
-                return dmerged
+                continue
             elif (isinstance(cv,dict) and isinstance(mv,dict)):
                 #print("merging dicts")
                 dmerged[key]=mergeDicts(cv,mv)
@@ -464,10 +476,11 @@ def mergeDicts(dcurrent,dmerged):
                     #instances in which we don't care
                     #1) They're the same thing
                     #2) Either one is None
+                    if is_missing(cv):
+                        continue
                     if ((isinstance(mv, typing.Hashable)
                     and isinstance(cv, typing.Hashable)
-                    and mv==cv) or cv is None
-                    or mv is None):
+                    and mv==cv)):
                         continue
                     else:
                         if key == 'score':
@@ -488,7 +501,6 @@ def mergeDicts(dcurrent,dmerged):
             dmerged[key]=cv
         #print("value is now "+str(dmerged[key]))
     return dmerged
-
 
 def pre_merge_process(data,key, agent_name,inforesid):
     mesg = get_object_or_404(Message.objects.filter(pk=key))
@@ -551,6 +563,8 @@ def post_process(mesg, key, agent_name, incoming_message=None):
         record_error(e)
         mesg.status=status
         mesg.code=code
+        # this save can mark the parent Done, so store the block-list filtered data with it
+        mesg.save_compressed_dict(data)
         mesg.save()
 
 
@@ -875,6 +889,7 @@ def merge_and_post_process(self, parent_pk,message_to_merge, agent_name):
     return
 
 def remove_blocked(mesg, data, blocklist=None):
+    """Remove block-listed nodes and edges depending on them, from data in place."""
     try:
         #logging.info("Getting the length of the dictionary in {} bytes".format(get_deep_size(data)))
         if blocklist is None:
@@ -1039,12 +1054,6 @@ def remove_blocked(mesg, data, blocklist=None):
             "DEBUG"
         ]
         add_log_entry(data,log_tuple_counts)
-        #mesg.status='D'
-        #mesg.code=200
-        mesg.save_compressed_dict(data)
-        #mesg.data=data
-        mesg.save()
-
         return (str(mesg.id),removed_nodes,results_to_remove)
     except Exception as e:
         logging.error("Problem with removing results from block list ")
@@ -1469,42 +1478,31 @@ def canonizeMessage(kg,results):
 
 def ScoreStatCalc(results):
     stat={}
-    scoreList = []
+    confidence_list = []
     if results is not None and len(results)>0:
         for res in results:
-            if 'analyses' in res.keys() and res['analyses'] != [] and res['analyses'] is not None:
-                if len(res['analyses']) > 1:
-                    temp_score = []
-                    for analysis in res['analyses']:
-                        if 'score' in analysis.keys() and analysis['score'] is not None:
-                            temp_score.append(analysis['score'])
-                    if len(temp_score)>0:
-                        score = statistics.mean(temp_score)
-                    else:
-                        score = None
+            ordering_components = res.get('ordering_components')
+            if not isinstance(ordering_components, dict):
+                logging.debug(
+                    "Result has no valid ordering_components dictionary"
+                )
+                continue
 
-                elif len(res['analyses']) == 1:
-                    if 'score' in res['analyses'][0]:
-                        score = res['analyses'][0]['score']
-                    else:
-                        logging.debug('Result doesnt have score field')
-                        score = None
+            confidence = ordering_components.get('confidence')
 
-
-                if score is not None:
-                    scoreList.append(score)
+            if confidence is not None:
+                confidence_list.append(confidence)
             else:
-                logging.error("Results dont have the required fields")
-                return stat
+                logging.debug("Result doesnt have confidence field")
 
         try:
-            if len(scoreList) <= 1:
+            if len(confidence_list) <= 1:
                 return stat
-            stat['median'] = statistics.median(scoreList)
-            stat['mean'] = statistics.mean(scoreList)
-            stat['stdev'] = statistics.stdev(scoreList)
-            stat['minimum'] = min(scoreList)
-            stat['maximum'] = max(scoreList)
+            stat['median'] = statistics.median(confidence_list)
+            stat['mean'] = statistics.mean(confidence_list)
+            stat['stdev'] = statistics.stdev(confidence_list)
+            stat['minimum'] = min(confidence_list)
+            stat['maximum'] = max(confidence_list)
         except Exception as e:
             logging.error("Error in calculating statistics")
             logging.error(e.__traceback__)
@@ -1754,6 +1752,8 @@ def get_confidence(result):
             score_product = score_product * (1 - analysis["score"])
     confidence_score = 1 - score_product
     return confidence_score
+
+
 def getResultMap(results):
     if results is not None:
         map ={}
@@ -1782,4 +1782,13 @@ def format_log_timestamp(value=None):
         value.astimezone(timezone.utc)
         .isoformat(timespec="milliseconds")
         .replace("+00:00", "Z")
+    )
+
+def is_missing(value):
+    return (
+        value is None
+        or(
+            isinstance(value, str)
+            and value.strip().casefold() in {"","none","null"}
+        )
     )

@@ -588,8 +588,7 @@ def message(req, key):
                     mesg.result_count = 0
                 mesg.save()
 
-                return HttpResponse(json.dumps(mesg.to_dict(), indent=2),
-                                    status=201)
+                return JsonResponse({"pk": str(mesg.pk)}, status=201)
 
             except Message.DoesNotExist:
                 return HttpResponse('Unknown state reference %s' % key, status=404)
@@ -897,6 +896,8 @@ def block(req,key):
         mesg = get_object_or_404(Message.objects.filter(pk=key))
         data = mesg.decompress_dict()
         report=utils.remove_blocked(mesg,data)
+        mesg.save_compressed_dict(data)
+        mesg.save()
         httpjson = {
             "pk":report[0],
             "blocked_nodes":report[1],
