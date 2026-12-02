@@ -1163,9 +1163,8 @@ def annotate_nodes(mesg,data,agent_name):
         logging.info('sending %s curie ides to the annotator'% len(curie_list))
         with tracer.start_as_current_span("annotator") as span:
             try:
-                atr = annotator.Annotator(query_backend="es")
+                atr = annotator.Annotator()
                 rj = run_on_annotator_loop(atr.annotate_curie_list(curie_list))
-
 
                 # r = requests.post(ANNOTATOR_URL,json=nodes_message,headers=headers)
                 # r.raise_for_status()
