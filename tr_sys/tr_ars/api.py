@@ -536,7 +536,7 @@ def message(req, key):
                     return HttpResponse("Response received but Message is already in state "+str(mesg.code)+". Response rejected\n",status=400)
                 if res is not None and result_length>0:
                     mesg.result_count = result_length
-                    scorestat = utils.ScoreStatCalc(res)
+                    scorestat = utils.ScoreStatCalc(res, use_analysis_scores=True)
                     mesg.result_stat = scorestat
                     #before we do basically anything else, we normalize
                     parent_pk = mesg.ref_id
@@ -547,35 +547,14 @@ def message(req, key):
                     #utils.pre_merge_process(message_to_merge,key, agent_name, inforesid)
                     if mesg.data and 'results' in mesg.data and mesg.data['results'] != None and len(mesg.data['results']) > 0:
                         mesg = Message.create(name=mesg.name, status=status, actor=mesg.actor, ref=mesg)
-                    if "validate" in mesg.params.keys() and not mesg.params["validate"]:
-                        valid = True
-                    else:
-                        #utils.remove_phantom_support_graphs(message_to_merge)
-                        valid = utils.validate(message_to_merge)
-                    if valid:
-                        if agent_name.startswith('ara-'):
-                            logger.info("pre async call for agent %s" % agent_name)
-                            #utils.merge_and_post_process(parent_pk,message_to_merge['message'],agent_name)
-                            utils.merge_and_post_process.apply_async((parent_pk,message_to_merge['message'],agent_name))
-                            logger.info("post async call for agent %s" % agent_name)
-                    else:
-                        logger.debug("Validation problem found for agent %s with pk %s" % (agent_name, str(mesg.ref_id)))
-                        code = 422
-                        status = 'E'
-                        mesg.status = status
-                        mesg.code = code
-                        mesg.save_compressed_dict(data)
-                        mesg.save()
-                        notification = {
-                            "event_type":"ara_failed_validation",
-                            "ara_name":actor.inforesid,
-                            "child_uuid":str(mesg.pk),
-                            "ara_response_status": status,
-                            "ara_n_results":result_length
-                        }
-                        parent.notify_subscribers(notification)
-                        return HttpResponse("Problem with TRAPI Validation",
-                                            status=422)
+
+                    # Skip validation until a TRAPI 2.0 validator is available.
+                    if agent_name.startswith("ara-"):
+                        logger.info("pre async call for agent %s", agent_name)
+                        utils.merge_and_post_process.apply_async(
+                            (parent_pk, message_to_merge["message"], agent_name)
+                        )
+                        logger.info("post async call for agent %s", agent_name)
 
                 mesg.status = status
                 mesg.code = code

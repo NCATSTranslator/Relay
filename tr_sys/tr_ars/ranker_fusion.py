@@ -2,6 +2,8 @@ import math
 import logging
 import os
 
+from .bindings import result_key
+
 
 logger = logging.getLogger(__name__)
 
@@ -77,38 +79,11 @@ def configured_source(inforesid, agent_name, weights):
     return None
 
 
-def _result_key(result):
-    """
-    Build a frozenset of bound node IDs for a single input result dict with "node_bindings" key.
-    """
-    node_bindings = result.get("node_bindings") or {}
-    ids = set()
-    for bindings in node_bindings.values():
-        if not isinstance(bindings, list):
-            continue
-        for binding in bindings:
-            if isinstance(binding, dict) and binding.get("id") is not None:
-                ids.add(binding["id"])
-    if not ids:
-        return None
-    return frozenset(ids)
-
-
 def _rank_map_from_results(results):
-    """
-    converts a ranker's ordered result list into a lookup table by building a lookup dict 
-    mapping node_binding id frozenset in a result item to its index or ranked position in result list
-    Args:
-        results (list): a ordered list of ranked results by a ranker
-
-    Returns:
-        dict: a lookup dict with node binding id frozenset as keys. Note that if two results 
-        produce the same frozenset key, only the first rank is kept. That preserves the best 
-        rank from that ranker for duplicate-equivalent answers.
-    """
+    """Keep the first rank for each set of query-node assignments."""
     rank_map = {}
     for index, result in enumerate(results or [], start=1):
-        key = _result_key(result)
+        key = result_key(result)
         if key is not None and key not in rank_map:
             rank_map[key] = index
     return rank_map
@@ -151,7 +126,7 @@ def apply_weighted_rrf(data, ranker_results_by_source, weights, c_value):
     scored = []
     matched = 0
     for original_index, result in enumerate(results):
-        key = _result_key(result)
+        key = result_key(result)
         score = 0.0
         source_ranks = {}
         source_contributions = {}
