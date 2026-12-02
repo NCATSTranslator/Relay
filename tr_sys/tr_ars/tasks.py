@@ -219,24 +219,23 @@ def catch_timeout_async():
     max_time_pathfinder = now-timezone.timedelta(minutes=5)
 
     #retrieving last 15 min running records might become overwhelming, so we might need to refine this filter to grab records between 4 min< x < 15 min or have 2 sets (for standard/pathfinder) queires
-    messages = Message.objects.filter(timestamp__gt=time_threshold, status__in='R').values_list('actor','id','timestamp','updated_at','params')
+    messages = Message.objects.filter(timestamp__gt=time_threshold, status__in='R').values_list('actor__agent__name','id','timestamp','updated_at','params')
     for mesg in messages:
-        mpk=mesg[0]
+        agent_name = mesg[0]
         id = mesg[1]
-        actor = Agent.objects.get(pk=mpk)
         timestamp=mesg[2]
-        query_type=mesg[4]['query_type'] if actor.name != 'ars-ars-agent' else None
+        query_type=(mesg[4] or {}).get('query_type') if agent_name != 'ars-ars-agent' else None
 
-        logging.info(f'actor: {actor} id: {mesg[1]} timestamp: {mesg[2]} updated_at {mesg[3]} query_type {query_type}')
+        logging.info(f'agent: {agent_name} id: {mesg[1]} timestamp: {mesg[2]} updated_at {mesg[3]} query_type {query_type}')
         logging.info(f'max_time_pathfinder: {max_time_pathfinder} -- timestamp: {timestamp} -- max_time_merged: {max_time_merged} -- max_time: {max_time}')
 
         #exempting parents from timing out
-        if actor.name == 'ars-default-agent':
+        if agent_name == 'ars-default-agent':
             continue
 
-        elif actor.name == 'ars-ars-agent':
+        elif agent_name == 'ars-ars-agent':
             if timestamp < max_time_merged:
-                logging.info('merge_agent pk: %s has been running more than 8 min, setting its code to 598')
+                logging.info('merge_agent pk: %s has been running more than 8 min, setting its code to 598', id)
                 message = get_object_or_404(Message.objects.filter(pk=id))
                 message.code = 598
                 message.status = 'E'
@@ -246,7 +245,7 @@ def catch_timeout_async():
                 continue
         else:
             if query_type == 'standard' and timestamp < max_time:
-                logging.info(f'for actor: {actor.name}, and pk {str(id)} of query type: {query_type}, the status is still "Running" after 5 min, setting code to 598')
+                logging.info(f'for actor: {agent_name}, and pk {str(id)} of query type: {query_type}, the status is still "Running" after 5 min, setting code to 598')
                 message = get_object_or_404(Message.objects.filter(pk=id))
                 message.code = 598
                 message.status = 'E'
@@ -254,7 +253,7 @@ def catch_timeout_async():
                 message.save(update_fields=['status','code','updated_at'])
 
             elif query_type == 'pathfinder' and timestamp < max_time_pathfinder:
-                logging.info(f'for actor: {actor.name}, and pk {str(id)} of query type: {query_type},the status is still "Running" after 10 min, setting code to 598')
+                logging.info(f'for actor: {agent_name}, and pk {str(id)} of query type: {query_type},the status is still "Running" after 10 min, setting code to 598')
                 message = get_object_or_404(Message.objects.filter(pk=id))
                 message.code = 598
                 message.status = 'E'
