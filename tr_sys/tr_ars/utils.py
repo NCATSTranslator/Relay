@@ -1124,6 +1124,19 @@ def sperate_annotated_nodes(nodes):
 
     return unannotated
 
+_annotator_loop = None
+
+def run_on_annotator_loop(coroutine):
+    """Run a coroutine on one event loop kept for the life of this process.
+
+    The annotator caches its HTTP clients between calls, and their pooled connections belong to
+    the loop that opened them, so the loop has to outlive each call.
+    """
+    global _annotator_loop
+    if _annotator_loop is None or _annotator_loop.is_closed():
+        _annotator_loop = asyncio.new_event_loop()
+    return _annotator_loop.run_until_complete(coroutine)
+
 def annotate_nodes(mesg,data,agent_name):
     #TODO pull this URL from SmartAPI
     headers = {'Content-type': 'application/json'}
@@ -1150,9 +1163,8 @@ def annotate_nodes(mesg,data,agent_name):
         logging.info('sending %s curie ides to the annotator'% len(curie_list))
         with tracer.start_as_current_span("annotator") as span:
             try:
-                atr = annotator.Annotator(query_backend="es")
-                rj = asyncio.run(atr.annotate_curie_list(curie_list))
-
+                atr = annotator.Annotator()
+                rj = run_on_annotator_loop(atr.annotate_curie_list(curie_list))
 
                 # r = requests.post(ANNOTATOR_URL,json=nodes_message,headers=headers)
                 # r.raise_for_status()
