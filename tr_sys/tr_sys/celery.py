@@ -4,7 +4,8 @@ import os
 
 from celery import Celery
 from celery.schedules import crontab
-from celery.signals import worker_process_init
+from celery.signals import task_postrun, worker_process_init
+from django.db import reset_queries
 
 from .gc_tuning import apply_gc_threshold
 from .otel_config import configure_opentelemetry
@@ -35,6 +36,18 @@ def tune_gc(**kwargs):
     apply_gc_threshold()
 
 
+@task_postrun.connect
+def clear_query_log(**kwargs):
+    # With DEBUG on, Django keeps a ton of logs in memory,
+    # for this application that includes very large SQL blobs.
+    # Django resets these logs on web requests but not for celery worker
+    # tasks. This was previously causing unnecessary OOM crashes when
+    # logs accumulate across tasks on multiple workers. Here we reset
+    # the query logs after each task, to prevent that.
+    # With DEBUG off the log is empty and this does nothing.
+    reset_queries()
+
+
 @app.task(bind=True)
 def debug_task(self):
     print('Request: {0!r}'.format(self.request))
@@ -53,6 +66,11 @@ app.conf.update(
     task_publish_retry=True, #publishing task messages will be retried in the case of connection loss
     task_default_delivery_mode='persistent',
     task_create_missing_queues=True,  # ← This one ensures auto-creation with durability
+    # Merges go to their own queue. The worker that consumes it (config/start_celery.sh) has as many
+    # slots as merges we allow at once, so merges wait in the queue in arrival order instead of
+    # polling for a token. Every worker setup must consume `heavy` (-Q celery,heavy for a single worker).
+    # Set here rather than in settings.py because deployments replace settings.py.
+    task_routes={'merge-and-post-process': {'queue': 'heavy'}},
     worker_prefetch_multiplier=1,#Rabbit doesn’t dump a huge pile of messages onto workers
     worker_disable_prefetch=True,#reduce “workers reserving work they can’t start yet” which directly reduces “unacknowledged sitting around
     # useful for crash resilience,when you have task with long duration->

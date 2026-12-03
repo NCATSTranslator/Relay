@@ -6,8 +6,9 @@ import gzip
 import logging
 import traceback
 import os, sys
+import random
 from datetime import time, datetime
-from django.db import transaction, DatabaseError
+from django.db import connection, transaction, DatabaseError
 import requests
 import statistics
 from .api import get_ars_actor, get_or_create_actor
@@ -38,14 +39,11 @@ from pydantic import ValidationError
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 
-from tr_sys.celery_gates.expensive_gate import exp_backoff_with_jitter
-
 tracer = trace.get_tracer(__name__)
 import asyncio
 import zstandard as zstd
-from tr_sys.celery_gates.context import (expensive_section)
 from tr_sys.otel_config import count_error, record_error
-from celery.exceptions import Retry
+from celery.exceptions import Retry, MaxRetriesExceededError
 
 ARS_ACTOR = {
     'channel': [],
@@ -60,6 +58,34 @@ ARS_ACTOR = {
 NORMALIZER_URL=os.getenv("TR_NORMALIZER") if os.getenv("TR_NORMALIZER") is not None else "https://nodenorm-es.ci.transltr.io/get_normalized_nodes"
 ANNOTATOR_URL=os.getenv("TR_ANNOTATOR") if os.getenv("TR_ANNOTATOR") is not None else "https://biothings.ncats.io/curie"
 APPRAISER_URL=os.getenv("TR_APPRAISE") if os.getenv("TR_APPRAISE") is not None else "https://answerappraiser.ci.transltr.io/get_appraisal"
+MERGE_ERROR_MAX_RETRIES = int(os.getenv("ARS_MERGE_ERROR_MAX_RETRIES", "8"))
+# Celery retry budget for a merge waiting on its parent's merge lock.
+MERGE_LOCK_MAX_RETRIES = int(os.getenv("ARS_MERGE_LOCK_MAX_RETRIES", "100"))
+
+
+def exp_backoff_with_jitter(retries: int, base: int = 1, max_delay: int = 30) -> int:
+    """
+    Exponential backoff with jitter: about 1, 2, 4, 8, 16s, then capped at 30s.
+    `retries` is the current retry count (0..).
+
+    Use this for retrying genuine failures (e.g. a downstream error), not for lock
+    contention. Use constant_backoff_with_jitter for that.
+    """
+    rcount = max(0, int(retries or 0))
+    delay = min(max_delay, base * (2 ** rcount))
+    delay = int(delay * random.uniform(0.8, 1.2))
+    return max(1, delay)
+
+
+def constant_backoff_with_jitter(base: float = 2, spread: float = 3) -> float:
+    """
+    Short, roughly-constant backoff with jitter, for lock contention.
+    Unlike exponential backoff, this keeps a waiting task checking on a short, steady cadence, so
+    a lock freed by a finishing task is picked up within a few seconds. The delay is 2-5 seconds
+    by default. Don't go much faster: each failed check is another full round trip through the
+    broker.
+    """
+    return base + random.random() * spread
 
 class QueryGraph():
     def __init__(self,qg):
@@ -677,51 +703,49 @@ def apply_ranker_fusion(mesg, data, incoming_agent_name=None, incoming_message=N
 
     return ranker_fusion.apply_weighted_rrf(data, ranker_results_by_source, weights, config["c_value"])
 
-# def lock_merge(message):
-#     pass
-#     if message.merge_semaphore is True:
-#         return True
-#     else:
-#         message.merge_semaphore=True
-#         message.save()
-#         return False
-def try_lock_merge(message: Message) -> bool:
-    """
-    Attempt to acquire the DB boolean lock (merge_semaphore) for this Message.
-    Return True if lock was acquired by this caller, False if already locked.
-    NOTE: caller must be inside a select_for_update() transaction to avoid races.
-    """
-    # If already locked by someone else -> fail to acquire
-    if message.merge_semaphore:
-        return False
-    # Acquire the lock and persist
-    message.merge_semaphore = True
-    message.save(update_fields=["merge_semaphore"])
-    return True
-
-def unlock_merge(message: Message) -> None:
-    """Release the DB boolean lock."""
+def notify_merge_failed(parent, parent_pk, agent_name, reason):
+    """Tell subscribers that the merge of this agent's response was given up on. Never raises."""
     try:
-        message.merge_semaphore = False
-        message.save(update_fields=["merge_semaphore"])
-    except Exception:
-        logging.exception("Failed to release merge_semaphore for message %s", getattr(message, "pk", "<unknown>"))
-        raise
+        if parent is None:
+            parent = Message.objects.filter(pk=parent_pk).first()
+        if parent is not None:
+            parent.notify_subscribers({
+                "event_type": "merged_version_failed",
+                "agent_name": agent_name,
+                "reason": reason,
+                "merged_versions_list": parent.merged_versions_list if parent.merged_versions_list is not None else []
+            })
+    except Exception as notify_error:
+        logging.exception("Failed to notify subscribers of a failed merge (%s) for parent %s", reason, parent_pk)
+        record_error(notify_error)
 
-@shared_task(name="merge-and-post-process", bind=True, acks_late=True, max_retries=20)
-def merge_and_post_process(self, parent_pk,message_to_merge, agent_name):
+@shared_task(name="merge-and-post-process", bind=True, acks_late=True, max_retries=None)
+def merge_and_post_process(self, parent_pk, message_to_merge, agent_name, error_retries=0):
     """
     Safe merge & post-process task:
-    - Acquire expensive token (expensive_section) first
-    - Acquire DB boolean lock (inside short select_for_update atomic)
-    - Do merge_received(), post_process() and notifications
-    - Always release DB boolean lock in finally
-    - Use self.request.retries for retry/backoff
+    - Runs on the `heavy` queue, whose worker concurrency limits how many merges run at once.
+    - Lock the parent's row (select_for_update, SKIP LOCKED where the database has it). The row lock
+      is the merge lock: it is held until the merge transaction ends, so one merge per parent runs at
+      a time, and the database releases it whether the transaction commits, rolls back or the worker dies.
+    - Do merge_received() inside that transaction, then post_process() and notifications after it
+    - The Message.merge_semaphore column is no longer used as a lock; its value is ignored.
+
+    Retries:
+    - Contention (the parent's merge lock is held) uses Celery's own counter, self.request.retries,
+      capped at MERGE_LOCK_MAX_RETRIES, with a short constant delay so a waiting merge starts soon
+      after the lock frees.
+    - Errors in the merge itself are counted in the error_retries argument, capped at
+      MERGE_ERROR_MAX_RETRIES, with exponential backoff (1, 2, 4, 8, 16s, then 30s) to give a
+      downstream service time to recover. Lock waits never use up this budget. The reverse is not
+      true: every retry advances self.request.retries, so each error retry also uses one of the
+      MERGE_LOCK_MAX_RETRIES.
+    - max_retries=None on the decorator means Celery imposes no limit of its own. Contention retry
+      sites must pass max_retries; the error path relies on the error_retries cap. A retry with
+      neither would loop forever.
     """
     merged=None
     stats={}
     parent = None
-    locked = False
     task_span = trace.get_current_span()
     attempt = (getattr(self.request, "retries", 0) or 0) + 1
     outcome = "unknown"
@@ -730,121 +754,107 @@ def merge_and_post_process(self, parent_pk,message_to_merge, agent_name):
     task_span.set_attribute("merge.attempt", attempt)
     logging.info(f"🚀Starting merge for %s with parent PK: %s"% (agent_name,parent_pk))
     try:
-        #Acquire an expensive token so we don't hold DB locked while waiting
-        with expensive_section(self):
-            logging.info("[%s] 🟢 acquired expensive token", self.request.id)
+        # short critical section: lock row + decide if we can merge
+        with transaction.atomic():
+            with tracer.start_as_current_span("merge.lock.acquire") as lock_span:
+                lock_span.set_attribute("merge.agent", agent_name)
+                lock_span.set_attribute("merge.attempt", attempt)
+                # SKIP LOCKED: a sibling merge keeps this row locked for all of merge_received, so a
+                # locked row comes back as no row and we don't block a worker slot waiting for it.
+                # Databases without SKIP LOCKED block here as before.
+                parents = Message.objects.select_for_update(
+                    skip_locked=connection.features.has_select_for_update_skip_locked)
+                parent = parents.filter(pk=parent_pk).first()
+                if parent is None and not Message.objects.filter(pk=parent_pk).exists():
+                    # no such parent: a retry would not find it either
+                    outcome = "parent_missing"
+                    logging.info("Message %s does not exist. Skipping merge." % parent_pk)
+                    return
+                lock_span.set_attribute("merge.lock.row_busy", parent is None)
+                # no row here means another merge for this parent holds the row lock
+                lock_acquired = parent is not None
+                if lock_acquired:
+                    # how many merges this parent has already absorbed, read off the row we just loaded
+                    version_index = len(parent.merged_versions_list or [])
+                    task_span.set_attribute("merge.version_index", version_index)
+                    lock_span.set_attribute("merge.version_index", version_index)
+                lock_span.set_attribute("merge.lock.acquired", lock_acquired)
+                task_span.set_attribute("merge.lock.acquired", lock_acquired)
+            if not lock_acquired:
+                # Another task holds the merge lock. Retry after a quick delay.
+                delay = constant_backoff_with_jitter()
+                outcome = "lock_contended"
+                task_span.set_attribute("merge.lock.retry_delay_seconds", delay)
+                logging.info(" 🔄 Merged_version locked for %s. Attempt %s. Retrying in %.1fs",
+                             agent_name, self.request.retries, delay)
+                # raise retry — requeues the task and frees the worker slot
+                raise self.retry(countdown=delay, max_retries=MERGE_LOCK_MAX_RETRIES)
+            # Perform the merge and persist minimal durable state inside the transaction
+            logging.info("Before merging for %s with parent PK: %s", agent_name, parent_pk)
+            #merging
+            with tracer.start_as_current_span("merge.merge_received") as merge_span:
+                merge_span.set_attribute("merge.agent", agent_name)
+                merge_span.set_attribute("merge.version_index", version_index)
+                merged, parent, stats = merge_received(parent, message_to_merge, agent_name)
+                # sizes of what we just produced, straight off the stats merge_received already computed
+                if isinstance(stats, dict):
+                    for stat in ("results", "knowledge_graph_nodes", "knowledge_graph_edges"):
+                        if stat in stats:
+                            merge_span.set_attribute("merge.%s" % stat, stats[stat])
+                            task_span.set_attribute("merge.%s" % stat, stats[stat])
+            logging.info(f"After merging for %s with parent PK: %s"% (agent_name,parent_pk))
+            parent.save(update_fields=['params','merged_versions_list','merged_version'])
 
-            # short critical section: lock row + decide if we can merge
-            try:
-                with transaction.atomic():
-                    # a span of its own because select_for_update can block here
-                    with tracer.start_as_current_span("merge.lock.acquire") as lock_span:
-                        parent = get_object_or_404(Message.objects.select_for_update().filter(pk=parent_pk))
-                        logging.info("the merge semaphore for agent %s is %s"% (agent_name, parent.merge_semaphore))
-                        # how many merges this parent has already absorbed, read off the row we just loaded
-                        version_index = len(parent.merged_versions_list or [])
-                        task_span.set_attribute("merge.version_index", version_index)
-                        lock_span.set_attribute("merge.version_index", version_index)
-                        lock_span.set_attribute("merge.agent", agent_name)
-                        lock_span.set_attribute("merge.attempt", attempt)
-                        #try to acquire DB boolean lock
-                        lock_acquired = try_lock_merge(parent)
-                        lock_span.set_attribute("merge.lock.acquired", lock_acquired)
-                        task_span.set_attribute("merge.lock.acquired", lock_acquired)
-                    if not lock_acquired:
-                        #someone else already locked it & possibly going through merge, retry ...
-                        retries = self.request.retries
-                        if retries < 10:
-                            delay = 5
-                            outcome = "lock_contended"
-                            task_span.set_attribute("merge.lock.retry_delay_seconds", delay)
-                            if retries >= 7:
-                                logging.warning("⚠️ High retry count (%s) for merge lock on parent=%s agent=%s.Retrying in %ss",retries, parent_pk, agent_name, delay)
-                            else:
-                                logging.info(" 🔄 Merged_version locked for %s. Attempt %s. Retrying in %ss",agent_name, retries, delay)
-                            # raise retry — this will release the expensive token (expensive_section finally), stop the task, requeues it and free the worker
-                            raise self.retry(countdown=delay)
-                        else:
-                            outcome = "lock_budget_exhausted"
-                            task_span.set_status(Status(StatusCode.ERROR, "gave up waiting for the per-parent merge lock"))
-                            logging.info("❌ Merging failed for %s %s after retries", agent_name, parent_pk)
-                            return
-                    else:
-                        logging.info(" the merge semaphore for agent %s is %s"% (agent_name, parent.merge_semaphore))
-                        locked = True
-                    # Perform the merge and persist minimal durable state inside the transaction
-                    logging.info(f"[{self.request.id}] ✅ ENTER expensive section")
-                    logging.info("Before merging for %s with parent PK: %s", agent_name, parent_pk)
-                    #merging
-                    with tracer.start_as_current_span("merge.merge_received") as merge_span:
-                        merge_span.set_attribute("merge.agent", agent_name)
-                        merge_span.set_attribute("merge.version_index", version_index)
-                        merged, parent, stats = merge_received(parent, message_to_merge, agent_name)
-                        # sizes of what we just produced, straight off the stats merge_received already computed
-                        if isinstance(stats, dict):
-                            for stat in ("results", "knowledge_graph_nodes", "knowledge_graph_edges"):
-                                if stat in stats:
-                                    merge_span.set_attribute("merge.%s" % stat, stats[stat])
-                                    task_span.set_attribute("merge.%s" % stat, stats[stat])
-                    logging.info(f"After merging for %s with parent PK: %s"% (agent_name,parent_pk))
-                    parent.save(update_fields=['params','merged_versions_list','merged_version'])
-
-                    if merged is None:
-                        outcome = "merge_returned_none"
-                        logging.info("merge_received returned None for %s %s", agent_name, parent_pk)
-                        return
-
-                    notification={
-                        "event_type":"merged_version_begun",
-                        "complete":False,
-                        "merged_versions_list":parent.merged_versions_list if parent.merged_versions_list is not None else []
-                    }
-                    parent.notify_subscribers(notification)
-            except Message.DoesNotExist:
-                outcome = "parent_missing"
-                logging.info("Message %s does not exist. Skipping merge.🚨" % parent_pk)
+            if merged is None:
+                outcome = "merge_returned_none"
+                logging.info("merge_received returned None for %s %s", agent_name, parent_pk)
                 return
 
-            # At this point: transaction committed, merged + parent persisted.
-            # Release the DB boolean lock immediately so other merges can proceed.
-            if locked and parent is not None:
-                try:
-                    unlock_merge(parent)
-                    locked = False
-                except Exception as e:
-                    logging.exception("Failed to release DB merge_semaphore for parent %s", parent_pk)
-                    record_error(e)
-
-
-            logging.info('merged data for agent %s with pk %s is returned & ready to be preprocessed' % (agent_name, str(merged.id)))
-            #post-process
-            # span is nested inside expensive_gate.hold, so the trace shows the token being held across the annotator/appraiser calls
-            with tracer.start_as_current_span("merge.post_process") as post_span:
-                post_span.set_attribute("merge.agent", agent_name)
-                post_span.set_attribute("merge.merged_pk", str(merged.id))
-                merged, code, status = post_process(merged, merged.id, agent_name, incoming_message=message_to_merge)
-                post_span.set_attribute("merge.post_process.code", code)
-                post_span.set_attribute("merge.post_process.status", status)
-            logging.info('post processing complete for agent %s with pk %s is returned & ready to be preprocessed' % (agent_name, str(merged.id)))
-            notification= {"event_type": "merged_version_available",
-                           "complete": False,
-                           "merged_version": str(merged.pk),
-                           "merged_versions_list": parent.merged_versions_list if parent.merged_versions_list is not None else [],
-                           'stats': stats}
+            notification={
+                "event_type":"merged_version_begun",
+                "complete":False,
+                "merged_versions_list":parent.merged_versions_list if parent.merged_versions_list is not None else []
+            }
             parent.notify_subscribers(notification)
 
-            merged.status = status
-            merged.code = code
-            merged.save()
-            outcome = "merged"
-            logging.info(f"[{self.request.id}] ✅ EXIT expensive section")
+        # At this point: transaction committed, merged + parent persisted, and the row lock released,
+        # so the next merge for this parent can start while this one post-processes.
+
+        logging.info('merged data for agent %s with pk %s is returned & ready to be preprocessed' % (agent_name, str(merged.id)))
+        #post-process
+        with tracer.start_as_current_span("merge.post_process") as post_span:
+            post_span.set_attribute("merge.agent", agent_name)
+            post_span.set_attribute("merge.merged_pk", str(merged.id))
+            merged, code, status = post_process(merged, merged.id, agent_name, incoming_message=message_to_merge)
+            post_span.set_attribute("merge.post_process.code", code)
+            post_span.set_attribute("merge.post_process.status", status)
+        logging.info('post processing complete for agent %s with pk %s is returned & ready to be preprocessed' % (agent_name, str(merged.id)))
+        notification= {"event_type": "merged_version_available",
+                       "complete": False,
+                       "merged_version": str(merged.pk),
+                       "merged_versions_list": parent.merged_versions_list if parent.merged_versions_list is not None else [],
+                       'stats': stats}
+        parent.notify_subscribers(notification)
+
+        merged.status = status
+        merged.code = code
+        merged.save()
+        outcome = "merged"
 
     except Retry:
-        # If we bubble here, expensive_section requested a retry before acquiring a token,
-        # or we explicitly raised retry while inside; allow it to propagate (worker freed).
-        if outcome == "unknown":
-            outcome = "gate_unavailable"
+        # The merge lock was held and we asked for a retry; let it propagate (worker slot freed).
         logging.info("Task retry requested — requeueing (parent=%s, retries=%s)",parent_pk, self.request.retries)
+        raise
+
+    except MaxRetriesExceededError:
+        # Lock retry budget exhausted.
+        # Not an error in the merge itself, so keep it out of the catch-all handling below.
+        outcome = "retry_budget_exhausted"
+        task_span.set_status(Status(StatusCode.ERROR, "exhausted the retry budget waiting on contention"))
+        logging.error("❌ Merge gave up after exhausting the retry budget for agent %s pk %s (retries=%s).",
+                      agent_name, parent_pk, self.request.retries)
+        # surface the failure to API consumers, not just logs/OTEL
+        notify_merge_failed(parent, parent_pk, agent_name, "retry_budget_exhausted")
         raise
 
     except Exception as e:
@@ -857,21 +867,22 @@ def merge_and_post_process(self, parent_pk,message_to_merge, agent_name):
             merged.status='E'
             merged.code = 422
             merged.save()
-        # retry on post_process failure
-        delay = exp_backoff_with_jitter(self.request.retries)
-        raise self.retry(exc=e, countdown=delay)
+        if error_retries >= MERGE_ERROR_MAX_RETRIES:
+            logging.error("Merge for agent %s pk %s failed after %s error retries; giving up.",
+                          agent_name, parent_pk, error_retries)
+            # Same event as running out of lock retries, so subscribers hear about either give-up.
+            # The parent is re-read: the copy in memory may list a merged version that was rolled back.
+            notify_merge_failed(None, parent_pk, agent_name, "error_retries_exhausted")
+            raise
+        delay = exp_backoff_with_jitter(error_retries)
+        raise self.retry(
+            kwargs={**(self.request.kwargs or {}), "error_retries": error_retries + 1},
+            exc=e, countdown=delay)
 
     finally:
         task_span.set_attribute("merge.outcome", outcome)
-        # Safety net: ensure DB boolean lock released if still held (should generally be False)
-        if locked and parent is not None:
-            try:
-                unlock_merge(parent)
-            except Exception as e:
-                logging.exception("Finalizer failed to unlock merge_semaphore for parent %s", parent_pk)
-                record_error(e)
 
-    logging.info("[%s] 🏁 after expensive section", self.request.id)
+    logging.info("[%s] 🏁 merge task finished", self.request.id)
     return
 
 def remove_blocked(mesg, data, blocklist=None):
@@ -1594,9 +1605,8 @@ def merge_received(parent,message_to_merge, agent_name, counter=0):
         new_merged_message.code=202
         new_merged_message.save()
 
-        #Now that we're done, we unlock update the merged_version on the parent, unlock it, and save
+        #Now that we're done, we update the merged_version on the parent; the caller saves it
         parent.merged_version=new_merged_message
-        parent.merge_semaphore=False
         #Need to do this because JSONFields in Django can't have a default (of [] in this case).
         #So, it starts as None/null
         new_merged_message_id_string=str(new_merged_message.id)
@@ -1619,9 +1629,7 @@ def merge_received(parent,message_to_merge, agent_name, counter=0):
     except Exception as e:
         logging.exception("problem with merging for %s :" % agent_name)
         record_error(e)
-        #If anything goes wrong, we at least need to unlock the semaphore
         #TODO make some actual proper Exception handling here.
-        parent.merge_semaphore=False
         parent.save()
         logging.info("return  empty dict for merged results")
         return {}

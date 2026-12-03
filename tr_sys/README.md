@@ -3,7 +3,7 @@ ARS implementation
 
 ### Prerequisites
 
-Require python 3.10+, django 3.1+ and channels packages.
+Require python 3.10+, and django 4.2+.
 
 Test your python environment
 ```bash
@@ -38,7 +38,7 @@ Start Celery task queuing
 ensure that `USE_CELERY=True` in tr_sys/settings.py
 
 ```bash
-cd tr_sys; celery -A tr_sys worker -l info
+cd tr_sys; celery -A tr_sys worker -l info -Q celery,heavy
 ```
 
 Bring up the server
