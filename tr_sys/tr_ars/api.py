@@ -436,12 +436,11 @@ def latest_pk(req, n):
 
         #now get the running PKs in the last 24 hours
         time_threshold = end_date - timezone.timedelta(hours=24)
-        running_mesg_list =Message.objects.filter(timestamp__gt=time_threshold, status__in='R').values_list('actor','id')
+        running_mesg_list =Message.objects.filter(timestamp__gt=time_threshold, status__in='R').values_list('actor__agent__name','id')
         for mesg in running_mesg_list:
-            mpk=mesg[0]
+            agent_name = mesg[0]
             id = mesg[1]
-            actor = Agent.objects.get(pk=mpk)
-            if actor.name == 'ars-default-agent':
+            if agent_name == 'ars-default-agent':
                 response['latest_24hr_running_pks'].append(id)
         return JsonResponse(response)
 
