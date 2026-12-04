@@ -578,7 +578,7 @@ def message(req, key):
                 mesg.code = 500
                 log_entry = {
                     "message":"Internal ARS Server Error",
-                    "timestamp":mesg.updated_at,
+                    "timestamp":utils.format_log_timestamp(),
                     "level":"ERROR"
                 }
                 if 'logs' in data.keys():

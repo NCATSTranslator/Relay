@@ -7,7 +7,13 @@ import pytest
 
 from tr_ars import api
 from tr_ars.ranker_fusion import apply_weighted_rrf
-from tr_ars.utils import ScoreStatCalc, mergeMessages, remove_blocked
+from tr_ars.utils import (
+    ScoreStatCalc,
+    mergeMessages,
+    node_type_filter,
+    remove_blocked,
+    specific_node_filter,
+)
 
 
 def result(subject, object_, score):
@@ -124,3 +130,27 @@ def test_callback_enqueues_merge_when_validation_is_requested(rf, monkeypatch):
     enqueue.assert_called_once_with((parent.pk, payload["message"], actor.agent.name))
     child.save_compressed_dict.assert_called_once_with(payload)
     child.save.assert_called_once_with()
+
+
+@pytest.mark.parametrize("binding_format", ["1.6", "2.0"])
+def test_node_filters_drop_results_binding_a_forbidden_node(binding_format):
+    def bind(identifier):
+        if binding_format == "2.0":
+            return {"ids": [identifier]}
+        return [{"id": identifier}]
+
+    def results():
+        return [
+            {"node_bindings": {"subject": bind("drug"), "object": bind("disease")}},
+            {"node_bindings": {"subject": bind("gene"), "object": bind("disease")}},
+        ]
+
+    kept = [{"node_bindings": {"subject": bind("gene"), "object": bind("disease")}}]
+    kg_nodes = {
+        "drug": {"categories": ["biolink:ChemicalEntity"]},
+        "gene": {"categories": ["biolink:Gene"]},
+        "disease": {"categories": ["biolink:Disease"]},
+    }
+
+    assert specific_node_filter(results(), ["drug"]) == kept
+    assert node_type_filter(kg_nodes, results(), ["ChemicalEntity"]) == kept

@@ -324,7 +324,8 @@ def mergeMessagesRecursive(mergedMessage,messageList,pk):
 
         mergedMessage["results"] = list(mergedResults.values())
         mergedMessage["knowledge_graph"]=mergedKnowledgeGraph
-        mergedMessage["auxiliary_graphs"]=mergedAux
+        if mergedAux:
+            mergedMessage["auxiliary_graphs"]=mergedAux
         logging.info(f'Merging: creating and converting complete for {pk}')
 
         return mergeMessagesRecursive(mergedMessage,messageList,pk)
@@ -926,6 +927,8 @@ def remove_blocked(mesg, data, blocklist=None):
                             aux_edges.remove(edge_id)
                 for aux_id in aux_graphs_to_remove:
                     del aux_graphs[aux_id]
+                if not aux_graphs:
+                    del data["message"]["auxiliary_graphs"]
                 #Some edges in the knowledge graph may reference aux graphs in an attribute called support_graphs
                 #If so, we need to remove any references there to ones we removed here
 
@@ -969,6 +972,8 @@ def remove_blocked(mesg, data, blocklist=None):
                                     graph for graph in analysis["support_graphs"]
                                     if graph not in aux_graphs_to_remove
                                 ]
+                                if not analysis["support_graphs"]:
+                                    del analysis["support_graphs"]
                             kept_analyses.append(analysis)
                         if not kept_analyses:
                             results_to_remove.append(result)
@@ -1113,7 +1118,7 @@ def sperate_annotated_nodes(nodes):
                 unannotated.append(curie)
             else:
                 annotated=False
-                for attribute in value['attributes']:
+                for attribute in value.get('attributes', []):
                     if 'attribute_type_id' in attribute.keys() and attribute['attribute_type_id'] == 'biothings_annotations':
                         annotated=True
                 if not annotated:
@@ -1262,7 +1267,7 @@ def post_processing_error(mesg,data,text):
     mesg.status = 'E'
     mesg.code = 206
     log_tuple=[text,
-               (mesg.updated_at).strftime('%H:%M:%S'),
+               format_log_timestamp(),
                "DEBUG"]
     logging.info(f'the log_tuple is %s'% log_tuple)
     add_log_entry(data,log_tuple)
@@ -1296,6 +1301,8 @@ def add_attribute(node_or_edge, attribute_json):
     for key in attribute_json.keys():
         if key is not None and key in template_attribute.keys():
             template_attribute[key]=attribute_json[key]
+    # TRAPI 2.0 does not allow nulls, so fields with no value are left out
+    template_attribute = {key: value for key, value in template_attribute.items() if value is not None}
     if 'attributes' in node_or_edge.keys():
         node_or_edge['attributes'].append(template_attribute)
     else:
@@ -1553,9 +1560,9 @@ def get_msg_stats(mesg_dict):
     for component in mesg_dict.keys():
         if component == "knowledge_graph":
             for subComp in ["nodes", "edges"]:
-                stats[f'{component}_{subComp}']=len(get_safe(mesg_dict, f'{component}',f'{subComp}'))
+                stats[f'{component}_{subComp}']=len(get_safe(mesg_dict, f'{component}',f'{subComp}') or ())
         else:
-            stats[component]=len(mesg_dict[component])
+            stats[component]=len(mesg_dict[component] or ())
     return stats
 
 @app.task(name="merge_received")
@@ -1654,9 +1661,8 @@ def node_type_filter(kg_nodes, results, forbidden_category):
 
     for result in list(results):
         ids=[]
-        for res_node, res_value in result['node_bindings'].items():
-            for val in res_value:
-                ids.append(str(val['id']))
+        for res_value in result['node_bindings'].values():
+            ids.extend(binding_ids(res_value))
         if any(item in ids for item in forbidden_nodes):
             results.remove(result)
     return results
@@ -1664,9 +1670,8 @@ def node_type_filter(kg_nodes, results, forbidden_category):
 def specific_node_filter(results, forbbiden_node):
     for result in list(results):
         ids=[]
-        for res_node, res_value in result['node_bindings'].items():
-            for val in res_value:
-                ids.append(str(val['id']))
+        for res_value in result['node_bindings'].values():
+            ids.extend(binding_ids(res_value))
         if any(item in ids for item in forbbiden_node):
             results.remove(result)
     return results
