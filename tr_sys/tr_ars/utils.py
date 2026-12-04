@@ -1654,9 +1654,8 @@ def node_type_filter(kg_nodes, results, forbidden_category):
 
     for result in list(results):
         ids=[]
-        for res_node, res_value in result['node_bindings'].items():
-            for val in res_value:
-                ids.append(str(val['id']))
+        for res_value in result['node_bindings'].values():
+            ids.extend(binding_ids(res_value))
         if any(item in ids for item in forbidden_nodes):
             results.remove(result)
     return results
@@ -1664,9 +1663,8 @@ def node_type_filter(kg_nodes, results, forbidden_category):
 def specific_node_filter(results, forbbiden_node):
     for result in list(results):
         ids=[]
-        for res_node, res_value in result['node_bindings'].items():
-            for val in res_value:
-                ids.append(str(val['id']))
+        for res_value in result['node_bindings'].values():
+            ids.extend(binding_ids(res_value))
         if any(item in ids for item in forbbiden_node):
             results.remove(result)
     return results
