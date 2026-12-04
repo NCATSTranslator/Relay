@@ -1560,9 +1560,9 @@ def get_msg_stats(mesg_dict):
     for component in mesg_dict.keys():
         if component == "knowledge_graph":
             for subComp in ["nodes", "edges"]:
-                stats[f'{component}_{subComp}']=len(get_safe(mesg_dict, f'{component}',f'{subComp}'))
+                stats[f'{component}_{subComp}']=len(get_safe(mesg_dict, f'{component}',f'{subComp}') or ())
         else:
-            stats[component]=len(mesg_dict[component])
+            stats[component]=len(mesg_dict[component] or ())
     return stats
 
 @app.task(name="merge_received")
