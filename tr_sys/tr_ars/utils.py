@@ -1301,6 +1301,8 @@ def add_attribute(node_or_edge, attribute_json):
     for key in attribute_json.keys():
         if key is not None and key in template_attribute.keys():
             template_attribute[key]=attribute_json[key]
+    # TRAPI 2.0 does not allow nulls, so fields with no value are left out
+    template_attribute = {key: value for key, value in template_attribute.items() if value is not None}
     if 'attributes' in node_or_edge.keys():
         node_or_edge['attributes'].append(template_attribute)
     else:
