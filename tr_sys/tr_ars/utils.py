@@ -1118,7 +1118,7 @@ def sperate_annotated_nodes(nodes):
                 unannotated.append(curie)
             else:
                 annotated=False
-                for attribute in value['attributes']:
+                for attribute in value.get('attributes', []):
                     if 'attribute_type_id' in attribute.keys() and attribute['attribute_type_id'] == 'biothings_annotations':
                         annotated=True
                 if not annotated:
