@@ -38,7 +38,45 @@ def test_merge_preserves_distinct_assignments_and_combines_duplicate_analyses():
         )
         for answer in merged["results"]
     ] == [("A", "B", [0.3, 0.4, 0.1]), ("C", "B", [0.5]), ("B", "A", [0.2])]
-    assert len(second["results"][0]["analyses"]) == 1
+    # the last message is merged into in place and returned, not copied
+    assert merged is second
+    assert len(first["results"][0]["analyses"]) == 1
+
+
+def test_saved_merged_versions_are_unchanged_by_later_merges():
+    def saved(msg):
+        return json.dumps(msg, sort_keys=True)
+
+    first = message([result("A", "B", 0.1)])
+    second = message([result("A", "B", 0.2), result("C", "B", 0.3)])
+    third = message([result("A", "B", 0.4), result("D", "B", 0.5)])
+
+    # each merged version is stored serialized and reloaded fresh, as the database does
+    version1 = saved(first)
+    version2 = saved(mergeMessages([json.loads(version1), second], "test"))
+    version3 = saved(mergeMessages([json.loads(version2), third], "test"))
+
+    assert json.loads(version1)["results"][0]["analyses"] == [{"score": 0.1}]
+    assert len(json.loads(version2)["results"]) == 2
+    assert len(json.loads(version3)["results"]) == 3
+    assert [a["score"] for a in json.loads(version2)["results"][0]["analyses"]] == [0.2, 0.1]
+
+
+def test_snapshot_incoming_results_survives_merge(monkeypatch):
+    from tr_ars import ranker_fusion
+    from tr_ars.utils import snapshot_incoming_results
+
+    monkeypatch.setattr(ranker_fusion, "get_config", lambda: {"enabled": True})
+    first = message([result("A", "B", 0.1)])
+    second = message([result("A", "B", 0.2)])
+
+    snapshot = snapshot_incoming_results(second)
+    mergeMessages([first, second], "test")
+
+    assert [a["score"] for a in snapshot["results"][0]["analyses"]] == [0.2]
+
+    monkeypatch.setattr(ranker_fusion, "get_config", lambda: {"enabled": False})
+    assert snapshot_incoming_results(second) is None
 
 
 def test_rank_fusion_matches_legacy_and_trapi20_bindings_by_query_node():
