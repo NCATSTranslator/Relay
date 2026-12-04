@@ -145,8 +145,8 @@ def send_message(actor_dict, mesg_dict, timeout=300):
                         message_to_merge=rdata
                         agent_name = str(mesg.actor.agent.name)
                         child_pk=str(mesg.pk)
-                        logger.info("Running pre_merge_process for agent %s with %s" % (agent_name, len(results)))
-                        utils.pre_merge_process(message_to_merge,child_pk, agent_name, inforesid)
+                        # pre_merge_process is intentionally not called here, to match the async callback
+                        # path in api.py, so the stored child response stays exactly as the ARA returned it.
                     #Whether we did any additional processing or not, we need to save what we have
                     mesg.code = status_code
                     mesg.status = status
