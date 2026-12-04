@@ -1267,7 +1267,7 @@ def post_processing_error(mesg,data,text):
     mesg.status = 'E'
     mesg.code = 206
     log_tuple=[text,
-               (mesg.updated_at).strftime('%H:%M:%S'),
+               format_log_timestamp(),
                "DEBUG"]
     logging.info(f'the log_tuple is %s'% log_tuple)
     add_log_entry(data,log_tuple)
