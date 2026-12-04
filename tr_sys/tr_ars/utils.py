@@ -284,11 +284,31 @@ class TranslatorMessage():
     def __json__(self):
         return self.to_dict()
 
+def snapshot_incoming_results(message):
+    """
+    Copy only the results of an incoming message, in the shape apply_ranker_fusion reads.
+
+    mergeMessages edits its inputs in place, and the incoming message is the merge base, so
+    its results are replaced and altered by the merge.  Ranker fusion needs the incoming
+    agent's own ranking, so it is captured before the merge.  Only the results are copied,
+    not the knowledge graph or auxiliary graphs.  Skipped when ranker fusion is disabled.
+    """
+    if not ranker_fusion.get_config()["enabled"]:
+        return None
+    results = get_safe(message, "results")
+    if results is None:
+        results = get_safe(message, "message", "results")
+    return {"results": copy.deepcopy(results)} if results else None
+
+
 def mergeMessages(messageList,pk):
-    messageListCopy = copy.deepcopy(messageList)
-    #message = messageListCopy.pop()
-    message=messageListCopy.pop()
-    merged = mergeMessagesRecursive(message,messageListCopy, pk)
+    """
+    Merge the messages in messageList into the last one, which is edited in place and returned.
+    Callers that still need the original contents must copy what they need beforehand.
+    """
+    remaining=list(messageList)  # shallow: keeps the caller's list intact without copying messages
+    message=remaining.pop()
+    merged = mergeMessagesRecursive(message,remaining, pk)
 
     return merged
 
@@ -776,6 +796,8 @@ def merge_and_post_process(self, parent_pk,message_to_merge, agent_name):
                     logging.info(f"[{self.request.id}] ✅ ENTER expensive section")
                     logging.info("Before merging for %s with parent PK: %s", agent_name, parent_pk)
                     #merging
+                    # the merge edits message_to_merge in place, so keep the incoming results for ranker fusion
+                    incoming_snapshot = snapshot_incoming_results(message_to_merge)
                     with tracer.start_as_current_span("merge.merge_received") as merge_span:
                         merge_span.set_attribute("merge.agent", agent_name)
                         merge_span.set_attribute("merge.version_index", version_index)
@@ -822,7 +844,7 @@ def merge_and_post_process(self, parent_pk,message_to_merge, agent_name):
             with tracer.start_as_current_span("merge.post_process") as post_span:
                 post_span.set_attribute("merge.agent", agent_name)
                 post_span.set_attribute("merge.merged_pk", str(merged.id))
-                merged, code, status = post_process(merged, merged.id, agent_name, incoming_message=message_to_merge)
+                merged, code, status = post_process(merged, merged.id, agent_name, incoming_message=incoming_snapshot)
                 post_span.set_attribute("merge.post_process.code", code)
                 post_span.set_attribute("merge.post_process.status", status)
             logging.info('post processing complete for agent %s with pk %s is returned & ready to be preprocessed' % (agent_name, str(merged.id)))
