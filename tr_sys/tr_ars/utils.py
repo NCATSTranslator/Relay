@@ -324,7 +324,8 @@ def mergeMessagesRecursive(mergedMessage,messageList,pk):
 
         mergedMessage["results"] = list(mergedResults.values())
         mergedMessage["knowledge_graph"]=mergedKnowledgeGraph
-        mergedMessage["auxiliary_graphs"]=mergedAux
+        if mergedAux:
+            mergedMessage["auxiliary_graphs"]=mergedAux
         logging.info(f'Merging: creating and converting complete for {pk}')
 
         return mergeMessagesRecursive(mergedMessage,messageList,pk)
@@ -926,6 +927,8 @@ def remove_blocked(mesg, data, blocklist=None):
                             aux_edges.remove(edge_id)
                 for aux_id in aux_graphs_to_remove:
                     del aux_graphs[aux_id]
+                if not aux_graphs:
+                    del data["message"]["auxiliary_graphs"]
                 #Some edges in the knowledge graph may reference aux graphs in an attribute called support_graphs
                 #If so, we need to remove any references there to ones we removed here
 
@@ -969,6 +972,8 @@ def remove_blocked(mesg, data, blocklist=None):
                                     graph for graph in analysis["support_graphs"]
                                     if graph not in aux_graphs_to_remove
                                 ]
+                                if not analysis["support_graphs"]:
+                                    del analysis["support_graphs"]
                             kept_analyses.append(analysis)
                         if not kept_analyses:
                             results_to_remove.append(result)
