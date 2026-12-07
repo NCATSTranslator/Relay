@@ -25,6 +25,9 @@ servers:
   - url: https://ars-dev.transltr.io/
     description: Non-ITRB dev (internal use)
     x-maturity: development
+  - url: https://ars.ci.transltr.io/
+    description: ITRB CI server
+    x-maturity: staging
 tags:
   - name: 2.0.0
   - name: translator
