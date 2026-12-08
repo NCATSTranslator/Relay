@@ -41,13 +41,6 @@ rabbitmq:
     PullPolicy: Always
   containerPort: 5672
 
-redis:
-  image:
-    repository: 853771734544.dkr.ecr.us-east-1.amazonaws.com/translator-redis
-    tag: 6.2
-    PullPolicy: Always
-  containerPort: 6379
-
 affinity:
   # this ensures pod only runs on node with label application=managed-app
   nodeAffinity:
