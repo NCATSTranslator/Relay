@@ -1,6 +1,7 @@
 import copy
 import json
 import time as t
+from datetime import time, datetime, timezone
 import gzip
 import logging
 import traceback
@@ -21,6 +22,7 @@ import re
 from objsize import get_deep_size
 from django.shortcuts import get_object_or_404
 from . import ranker_fusion
+from .bindings import binding_ids, result_key
 from collections import Counter
 from reasoner_pydantic import (
     Query as vQuery,
@@ -308,73 +310,67 @@ class TranslatorMessage():
     def __json__(self):
         return self.to_dict()
 
+def snapshot_incoming_results(message):
+    """
+    Copy only the results of an incoming message, in the shape apply_ranker_fusion reads.
+
+    mergeMessages edits its inputs in place, and the incoming message is the merge base, so
+    its results are replaced and altered by the merge.  Ranker fusion needs the incoming
+    agent's own ranking, so it is captured before the merge.  Only the results are copied,
+    not the knowledge graph or auxiliary graphs.  Skipped when ranker fusion is disabled.
+    """
+    if not ranker_fusion.get_config()["enabled"]:
+        return None
+    results = get_safe(message, "results")
+    if results is None:
+        results = get_safe(message, "message", "results")
+    return {"results": copy.deepcopy(results)} if results else None
+
+
 def mergeMessages(messageList,pk):
-    messageListCopy = copy.deepcopy(messageList)
-    message = messageListCopy.pop()
-    merged = mergeMessagesRecursive(message,messageListCopy, pk)
+    """
+    Merge the messages in messageList into the last one, which is edited in place and returned.
+    Callers that still need the original contents must copy what they need beforehand.
+    """
+    remaining=list(messageList)  # shallow: keeps the caller's list intact without copying messages
+    message=remaining.pop()
+    merged = mergeMessagesRecursive(message,remaining, pk)
 
     return merged
 
 def mergeMessagesRecursive(mergedMessage,messageList,pk):
     #need to clean things up and average our normalized scores now that they're all in
     logging.info(f'Merging new pk: {pk} recursively.  Currently {str(len(messageList))} messages left in the queue')
-    logging.info(f'Current messages list in the queue: {messageList}')
-    if len(messageList)==0:
-        try:
-            results = mergedMessage.getResults()
-            if results is not None:
-                logging.info(f'Averaing normalized scores for {pk}')
-                try:
-                    results = results.getRaw()
-                    for result in results:
-                        if "normalized_score" in result.keys():
-                            ns = result["normalized_score"]
-                            if isinstance(ns,list) and len(ns)>0:
-                                result["normalized_score"]= sum(ns) / len(ns)
-                        else:
-                            logging.info('there is no normalized_score in result.keys()')
-                except Exception as e:
-                    print(e)
-                    logging.debug(e.__traceback__)
-                    record_error(e)
-        except Exception as e:
-            logging.debug(e.__traceback__)
-            record_error(e)
-        if mergedMessage is not None:
-            mergedMessage.status='Done'
-            mergedMessage.code = 200
-        else:
-            logging.info(f'Merged Message was NoneType for : {pk}')
+    #logging.info(f'Current messages list in the queue: {messageList}')
+    if not messageList:
         return mergedMessage
     else:
         currentMessage = messageList.pop()
         #merge Knowledge Graphs
         logging.info(f'Merging knowledge graphs for {pk}')
-        ckg = currentMessage.getKnowledgeGraph().getRaw()
-        mkg = mergedMessage.getKnowledgeGraph().getRaw()
+        ckg = currentMessage["knowledge_graph"]
+        mkg = mergedMessage["knowledge_graph"]
         mergedKnowledgeGraph = mergeDicts(ckg, mkg)
         logging.info(f'Merging knowledge graphs complete for {pk}')
 
         #merge Results
         logging.info(f'Merging results for {pk}')
-        currentResultMap= currentMessage.getResultMap()
-        mergedResultMap=mergedMessage.getResultMap()
+        currentResultMap= getResultMap(currentMessage.get("results"))
+        mergedResultMap= getResultMap(mergedMessage.get("results"))
         mergedResults=mergeDicts(currentResultMap,mergedResultMap)
         logging.info(f'Merging results complete for {pk}')
 
         #merge Aux Graphs
         logging.info(f'Merging aux graphs for {pk}')
-        currentAux = currentMessage.getAuxiliaryGraphs()
-        mergedAux=mergedMessage.getAuxiliaryGraphs()
+        currentAux = currentMessage.get("auxiliary_graphs")
+        mergedAux=mergedMessage.get("auxiliary_graphs")
         mergedAux=mergeDicts(currentAux,mergedAux)
         logging.info(f'Merging aux graphs complete for {pk}')
         logging.info(f'Merging: creating and converting for {pk}')
 
-        values = mergedResultMap.values()
-        newResults= Results(list(values))
-        mergedMessage.setResults(newResults)
-        mergedMessage.setKnowledgeGraph(KnowledgeGraph(mergedKnowledgeGraph))
-        mergedMessage.setAuxGraphs(mergedAux)
+        mergedMessage["results"] = list(mergedResults.values())
+        mergedMessage["knowledge_graph"]=mergedKnowledgeGraph
+        mergedMessage["auxiliary_graphs"]=mergedAux
         logging.info(f'Merging: creating and converting complete for {pk}')
 
         return mergeMessagesRecursive(mergedMessage,messageList,pk)
@@ -402,28 +398,20 @@ def mergeDicts(dcurrent,dmerged):
 
 
             if key == 'node_bindings':
-                cvv = [{node_key:node_value[0]} for node_key, node_value in cv.items() if 'id' in node_value[0]]
-                mvv = [{node_key:node_value[0]} for node_key, node_value in mv.items() if 'id' in node_value[0]]
-                if (all(isinstance(x, dict) for x in mvv)
-                    and all(isinstance(y, dict) for y in cvv)):
-                    cmap={}
-                    mmap={}
-                    for cd in cvv:
-                        for cd_key, cd_val in cd.items():
-                            if 'id' in cd_val:
-                                cmap[cd_val['id']]=cd_val
-                    for md in mvv:
-                        for md_key, md_val in md.items():
-                            if 'id' in md_val:
-                                mmap[md_val['id']]=md_val
-
-                    for ck in cmap.keys():
-                        if ck in mmap.keys():
-                            mmap[ck]=mergeDicts(cmap[ck],mmap[ck])
-                    else:
-                            mmap[ck]=cmap[ck]
-                    #dmerged[key]=list(mmap.values())
-                    # return dmerged
+                for query_node, incoming in (cv or {}).items():
+                    if query_node not in mv:
+                        mv[query_node] = incoming
+                    elif isinstance(incoming, dict) and isinstance(mv[query_node], dict):
+                        mergeDicts(incoming, mv[query_node])
+                    elif isinstance(incoming, list) and isinstance(mv[query_node], list):
+                        by_id = {binding["id"]: binding for binding in mv[query_node]}
+                        for binding in incoming:
+                            existing = by_id.get(binding["id"])
+                            if existing is None:
+                                mv[query_node].append(binding)
+                                by_id[binding["id"]] = binding
+                            else:
+                                mergeDicts(binding, existing)
 
             #attributes are another special case.  We largely want to append, but want to combine values in
             #matching attributes whose `value` are lists
@@ -459,7 +447,8 @@ def mergeDicts(dcurrent,dmerged):
                 continue
             #analyses are a special case in which we just append them at the result level
             elif key == 'analyses':
-                dmerged[key]=mv+cv
+                if cv is not None:
+                    dmerged[key] = mv + cv
                 continue
             elif (isinstance(cv,dict) and isinstance(mv,dict)):
                 #print("merging dicts")
@@ -598,7 +587,7 @@ def post_process(mesg, key, agent_name, incoming_message=None):
         code=444
         log_tuple =[
             f'node annotation internal error: {str(e)}',
-            datetime.now().strftime('%H:%M:%S'),
+            format_log_timestamp(),
             "DEBUG"
         ]
         add_log_entry(data,log_tuple)
@@ -633,7 +622,7 @@ def post_process(mesg, key, agent_name, incoming_message=None):
                     data,
                     [
                         "Weighted RRF ranker fusion applied: %s" % rrf_summary,
-                        datetime.now().strftime('%H:%M:%S'),
+                        format_log_timestamp(),
                         "DEBUG",
                     ],
                 )
@@ -662,7 +651,7 @@ def post_process(mesg, key, agent_name, incoming_message=None):
             post_processing_error(mesg,data,"Error in score stat calculation")
             log_tuple =[
                 "Error in score stat calculation",
-                datetime.now().strftime('%H:%M:%S'),
+                format_log_timestamp(),
                 "DEBUG"
             ]
             add_log_entry(data,log_tuple)
@@ -823,6 +812,8 @@ def merge_and_post_process(self, parent_pk, message_to_merge, agent_name, error_
             # Perform the merge and persist minimal durable state inside the transaction
             logging.info("Before merging for %s with parent PK: %s", agent_name, parent_pk)
             #merging
+            # the merge edits message_to_merge in place, so keep the incoming results for ranker fusion
+            incoming_snapshot = snapshot_incoming_results(message_to_merge)
             with tracer.start_as_current_span("merge.merge_received") as merge_span:
                 merge_span.set_attribute("merge.agent", agent_name)
                 merge_span.set_attribute("merge.version_index", version_index)
@@ -856,7 +847,7 @@ def merge_and_post_process(self, parent_pk, message_to_merge, agent_name, error_
         with tracer.start_as_current_span("merge.post_process") as post_span:
             post_span.set_attribute("merge.agent", agent_name)
             post_span.set_attribute("merge.merged_pk", str(merged.id))
-            merged, code, status = post_process(merged, merged.id, agent_name, incoming_message=message_to_merge)
+            merged, code, status = post_process(merged, merged.id, agent_name, incoming_message=incoming_snapshot)
             post_span.set_attribute("merge.post_process.code", code)
             post_span.set_attribute("merge.post_process.status", status)
         logging.info('post processing complete for agent %s with pk %s is returned & ready to be preprocessed' % (agent_name, str(merged.id)))
@@ -931,34 +922,37 @@ def remove_blocked(mesg, data, blocklist=None):
         edges = get_safe(data,"message","knowledge_graph","edges")
         aux_graphs = get_safe(data,"message","auxiliary_graphs")
         analyses_count = 0
-        removed_nodes=[]
+        removed_nodes = []
+        nodes_to_remove = set()
+        edges_to_remove = set()
+        aux_graphs_to_remove = set()
+        results_to_remove = []
         #The set of ids of nodes that need to be removed is the intersection of the Nodes keys and the blocklist
         if nodes is not None:
-            nodes_to_remove= list(set(blocklist.keys()) & set(nodes.keys()))
+            nodes_to_remove = blocklist.keys() & nodes.keys()
             #We remove those nodes first from the knowledge graph
             for node in nodes_to_remove:
                 removed_nodes.append(nodes[node])
                 del nodes[node]
 
             #Then we find any edges that have them as a subject or object and remove those
-            edges_to_remove=[]
+            edges = edges or {}
             for edge_id, edge in edges.items():
                 #we will add the things to remove here, but actually remove them later because edges_to_remove
                 #can get more things added to it because of instance in which we removed all the support graphs
                 #but we can't look for that until we have aux_graphs_to_remove
                 if edge['subject'] in nodes_to_remove or edge['object'] in nodes_to_remove:
-                    edges_to_remove.append(edge_id)
+                    edges_to_remove.add(edge_id)
 
 
             if aux_graphs is not None:
-                aux_graphs_to_remove=[]
                 for aux_id, aux_graph in aux_graphs.items():
 
                     aux_edges = get_safe(aux_graph,"edges")
                     overlap = list(set(aux_edges) & set(edges_to_remove))
                     #If we're removing ALL the edges, then the whole aux graph has to go
                     if len(overlap)==len(aux_edges):
-                        aux_graphs_to_remove.append(aux_id)
+                        aux_graphs_to_remove.add(aux_id)
                     #otherwise, we just remove the offending edges
                     if len(overlap)>0:
                         for edge_id in overlap:
@@ -981,74 +975,40 @@ def remove_blocked(mesg, data, blocklist=None):
                                             attribute['value'].remove(graph)
                                         #If we removed ALL the support graphs, the edge itself is no good
                                         if len(attribute['value'])==0 and edge_id not in edges_to_remove:
-                                            edges_to_remove.append(edge_id)
+                                            edges_to_remove.add(edge_id)
             #Now that we have ALL of the edges to remove, we do the actual removing
             for edge_id in edges_to_remove:
                 del edges[edge_id]
             #We do the same for results
             if results is not None:
-                results_to_remove = []
+                kept_results = []
                 for result in results:
-                    node_bindings = get_safe(result,"node_bindings")
-                    if node_bindings is not None:
-                        for k in node_bindings.keys():
-                            nb=node_bindings[k]
-                            for c in nb:
-                                the_id = get_safe(c,"id")
-                                if the_id in nodes_to_remove and result not in results_to_remove:
-                                    results_to_remove.append(result)
+                    node_bindings = result.get("node_bindings") or {}
+                    if any(nodes_to_remove.intersection(binding_ids(binding))
+                           for binding in node_bindings.values()):
+                        results_to_remove.append(result)
+                        continue
 
-
-                    analyses=get_safe(result,"analyses")
+                    analyses = result.get("analyses")
                     if analyses is not None:
-                        analyses_to_remove=[]
+                        kept_analyses = []
                         for analysis in analyses:
-                            edge_bindings = get_safe(analysis,"edge_bindings")
-                            if edge_bindings is not None:
-                                for edge_id,bindings in edge_bindings.items():
-                                    bindings_to_remove=[]
-                                    for binding in bindings:
-                                        if binding['id'] in edges_to_remove:
-                                            if(len(bindings)>1):
-                                                bindings_to_remove.append(binding)
-                                            elif analysis not in analyses_to_remove:
-                                                analyses_to_remove.append(analysis)
-                                    for br in bindings_to_remove:
-                                        bindings.remove(br)
-
-                            #adding new section to account for pathfinder queries having path bindings instead of
-                            #edge bindings.  MDW 08/17/26
-                            path_bindings = get_safe(analysis,"path_bindings")
-                            if path_bindings is not None:
-                                for path_id,path_bindings in path_bindings.items():
-                                    path_bindings_to_remove=[]
-                                    for path_binding in path_bindings:
-                                        if path_binding["id"] in aux_graphs_to_remove:
-                                            if(len(path_bindings)>1):
-                                                path_bindings_to_remove.append(path_binding)
-                                            elif analysis not in analyses_to_remove:
-                                                analyses_to_remove.append(analysis)
-                                for pr in path_bindings_to_remove:
-                                    path_bindings.remove(pr)
-
-
-
-                            support_graphs=get_safe(analysis,"support_graphs")
-                            support_graphs_to_remove=[]
-                            if support_graphs is not None and len(support_graphs)>0:
-                                for sg in support_graphs:
-                                    if sg in edges_to_remove:
-                                        support_graphs_to_remove.append(sg)
-                                for sg in support_graphs_to_remove:
-                                    support_graphs.remove(sg)
-                        for analysis in analyses_to_remove:
-                            analyses_count+=1
-                            analyses.remove(analysis)
-                        if len(analyses)==0 and result not in results_to_remove:
-                            #if removing the bad analyses leaves us with a result that would have none, we remove the result
+                            if (not prune_bindings(analysis.get("edge_bindings"), edges_to_remove)
+                                    or not prune_bindings(analysis.get("path_bindings"), aux_graphs_to_remove)):
+                                analyses_count += 1
+                                continue
+                            if analysis.get("support_graphs"):
+                                analysis["support_graphs"] = [
+                                    graph for graph in analysis["support_graphs"]
+                                    if graph not in aux_graphs_to_remove
+                                ]
+                            kept_analyses.append(analysis)
+                        if not kept_analyses:
                             results_to_remove.append(result)
-                for result in results_to_remove:
-                    results.remove(result)
+                            continue
+                        analyses[:] = kept_analyses
+                    kept_results.append(result)
+                results[:] = kept_results
 
         list_of_names = []
         for node in removed_nodes:
@@ -1058,7 +1018,7 @@ def remove_blocked(mesg, data, blocklist=None):
         logging.info('Removing results containing the following %s from PK: %s' % (str(nodes_to_remove), str(mesg.id)))
         log_tuple =[
             'Removed the following bad nodes: '+ str(list_of_names),
-            datetime.now().strftime('%H:%M:%S'),
+            format_log_timestamp(),
             "DEBUG"
         ]
         add_log_entry(data,log_tuple)
@@ -1077,7 +1037,7 @@ def remove_blocked(mesg, data, blocklist=None):
         }
         log_tuple_counts =[
             'Removed the following counts: '+ str(log_json),
-            datetime.now().strftime('%H:%M:%S'),
+            format_log_timestamp(),
             "DEBUG"
         ]
         add_log_entry(data,log_tuple_counts)
@@ -1089,6 +1049,23 @@ def remove_blocked(mesg, data, blocklist=None):
         logging.info(e, exc_info=True)
         logging.info('error message %s' % str(e))
         raise e
+
+def prune_bindings(bindings, removed_ids):
+    """Remove unusable alternatives and report whether required bindings survived."""
+    for binding in (bindings or {}).values():
+        ids = binding_ids(binding)
+        if not removed_ids.intersection(ids):
+            continue
+        if isinstance(binding, dict):
+            remaining = [identifier for identifier in ids if identifier not in removed_ids]
+            binding["ids"] = remaining
+        else:
+            remaining = [entry for entry, identifier in zip(binding, ids) if identifier not in removed_ids]
+            binding[:] = remaining
+        if not remaining:
+            return False
+    return True
+
 
 def appraise(mesg, data, agent_name, compress = True):
     CopyForMax = copy.deepcopy(data)
@@ -1153,7 +1130,7 @@ def appraise(mesg, data, agent_name, compress = True):
                 logging.error('results returned from appraiser is None')
             log_tuple =[
                 "Error in Appraiser "+ str(e),
-                datetime.now().strftime('%H:%M:%S'),
+                format_log_timestamp(),
                 "ERROR"
             ]
             add_log_entry(data,log_tuple)
@@ -1179,6 +1156,19 @@ def sperate_annotated_nodes(nodes):
         record_error(e)
 
     return unannotated
+
+_annotator_loop = None
+
+def run_on_annotator_loop(coroutine):
+    """Run a coroutine on one event loop kept for the life of this process.
+
+    The annotator caches its HTTP clients between calls, and their pooled connections belong to
+    the loop that opened them, so the loop has to outlive each call.
+    """
+    global _annotator_loop
+    if _annotator_loop is None or _annotator_loop.is_closed():
+        _annotator_loop = asyncio.new_event_loop()
+    return _annotator_loop.run_until_complete(coroutine)
 
 def annotate_nodes(mesg,data,agent_name):
     #TODO pull this URL from SmartAPI
@@ -1207,16 +1197,7 @@ def annotate_nodes(mesg,data,agent_name):
         with tracer.start_as_current_span("annotator") as span:
             try:
                 atr = annotator.Annotator()
-                loop = asyncio.get_event_loop()
-                # Check if an event loop is already running
-                if loop.is_running():
-                    # Use create_task to schedule the coroutine in the running loop
-                    logging.info('event loop is already running')
-                    rj = asyncio.ensure_future(atr.annotate_curie_list(curie_list))
-                else:
-                    # If no loop is running, create one and run it
-                    logging.info('event loop is not running so creating one')
-                    rj = loop.run_until_complete(atr.annotate_curie_list(curie_list))
+                rj = run_on_annotator_loop(atr.annotate_curie_list(curie_list))
 
                 # r = requests.post(ANNOTATOR_URL,json=nodes_message,headers=headers)
                 # r.raise_for_status()
@@ -1511,39 +1492,40 @@ def canonizeMessage(kg,results):
     return kg, results
 
 
-def ScoreStatCalc(results):
-    stat={}
-    confidence_list = []
-    if results is not None and len(results)>0:
-        for res in results:
-            ordering_components = res.get('ordering_components')
-            if not isinstance(ordering_components, dict):
-                logging.debug(
-                    "Result has no valid ordering_components dictionary"
-                )
-                continue
+def ScoreStatCalc(results, *, use_analysis_scores=False):
+    scores = []
+    for result in results or ():
+        if use_analysis_scores:
+            analysis_scores = [
+                analysis["score"] for analysis in result.get("analyses") or ()
+                if analysis.get("score") is not None
+            ]
+            if analysis_scores:
+                try:
+                    scores.append(statistics.mean(analysis_scores))
+                except (TypeError, ValueError) as error:
+                    logging.exception("Invalid analysis scores")
+                    record_error(error)
+        else:
+            components = result.get("ordering_components")
+            if isinstance(components, dict) and components.get("confidence") is not None:
+                scores.append(components["confidence"])
 
-            confidence = ordering_components.get('confidence')
+    if len(scores) <= 1:
+        return {}
+    try:
+        return {
+            "median": statistics.median(scores),
+            "mean": statistics.mean(scores),
+            "stdev": statistics.stdev(scores),
+            "minimum": min(scores),
+            "maximum": max(scores),
+        }
+    except (TypeError, ValueError) as error:
+        logging.exception("Error in calculating statistics")
+        record_error(error)
+        return {}
 
-            if confidence is not None:
-                confidence_list.append(confidence)
-            else:
-                logging.debug("Result doesnt have confidence field")
-
-        try:
-            if len(confidence_list) <= 1:
-                return stat
-            stat['median'] = statistics.median(confidence_list)
-            stat['mean'] = statistics.mean(confidence_list)
-            stat['stdev'] = statistics.stdev(confidence_list)
-            stat['minimum'] = min(confidence_list)
-            stat['maximum'] = max(confidence_list)
-        except Exception as e:
-            logging.error("Error in calculating statistics")
-            logging.error(e.__traceback__)
-            record_error(e)
-            return stat
-    return stat
 
 def normalizeScores(results):
 
@@ -1601,19 +1583,19 @@ def createMessage(actor,parent_pk):
 
 def get_msg_stats(mesg_dict):
     stats={}
-    for component in mesg_dict['message'].keys():
+    for component in mesg_dict.keys():
         if component == "knowledge_graph":
             for subComp in ["nodes", "edges"]:
-                stats[f'{component}_{subComp}']=len(get_safe(mesg_dict, "message", f'{component}',f'{subComp}'))
+                stats[f'{component}_{subComp}']=len(get_safe(mesg_dict, f'{component}',f'{subComp}'))
         else:
-            stats[component]=len(get_safe(mesg_dict, "message", f"{component}"))
+            stats[component]=len(mesg_dict[component])
     return stats
 
 @app.task(name="merge_received")
 def merge_received(parent,message_to_merge, agent_name, counter=0):
     current_merged_pk=parent.merged_version_id
     logging.info("Beginning merge for agent %s with current_pk: %s" %(agent_name,str(current_merged_pk)))
-    t_to_merge_message=TranslatorMessage(message_to_merge)
+    #t_to_merge_message=TranslatorMessage(message_to_merge)
     new_merged_message = createMessage(get_ars_actor(),str(parent.pk))
     logging.info("the merged_pk for agent %s is %s" % (agent_name, str(new_merged_message.pk)))
     new_merged_message.save()
@@ -1621,27 +1603,25 @@ def merge_received(parent,message_to_merge, agent_name, counter=0):
         #If at least one merger has already occurred, we merge the newcomer into that
         if current_merged_pk is not None :
             current_merged_message=get_object_or_404(Message.objects.filter(pk=current_merged_pk))
-            current_message_dict = get_safe(current_merged_message.to_dict(),"fields","data","message")
-            t_current_merged_message=TranslatorMessage(current_message_dict)
+            current_message_dict = get_safe(current_merged_message.decompress_dict(), "message")
+
             if current_message_dict is not None:
                 merged=mergeMessages([
-                    t_current_merged_message,
-                    t_to_merge_message,
+                    current_message_dict,
+                    message_to_merge
                 ],
                 str(new_merged_message.pk))
             else:
-                logging.error(f'current message dictionary returns none')
-            print()
+                raise ValueError(f'Previous merged message {current_merged_pk} has no message payload')
         #If not, we make the newcomer the current "merged" Message
         else:
             logging.info("first merge done on agent: %s" % agent_name)
-            merged = t_to_merge_message
+            merged = message_to_merge
 
 
-        merged_dict = merged.to_dict()
-        logging.info('the keys for merged_dict are %s' % merged_dict['message'].keys())
-        stats = get_msg_stats(merged_dict)
-        new_merged_message.save_compressed_dict(merged_dict)
+
+        new_merged_message.save_compressed_dict({"message":merged})
+        stats = get_msg_stats(merged)
         # new_merged_message.data = merged_dict
         new_merged_message.status='R'
         new_merged_message.code=202
@@ -1783,6 +1763,33 @@ def get_confidence(result):
             score_product = score_product * (1 - analysis["score"])
     confidence_score = 1 - score_product
     return confidence_score
+
+
+def getResultMap(results):
+    result_map = {}
+    for result in results or ():
+        key = result_key(result)
+        if key is None:
+            # Incomplete bindings do not supply enough evidence to combine results.
+            result_map[object()] = result
+        elif key in result_map:
+            result_map[key] = mergeDicts(result, result_map[key])
+        else:
+            result_map[key] = result
+    return result_map
+
+
+def format_log_timestamp(value=None):
+    if value is None:
+        value = datetime.now(timezone.utc)
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("Log timestamp must include timezone information")
+
+    return (
+        value.astimezone(timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
 
 def is_missing(value):
     return (

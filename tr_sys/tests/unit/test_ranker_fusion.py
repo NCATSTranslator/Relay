@@ -1,16 +1,4 @@
-import importlib.util
-from pathlib import Path
-
-
-def load_ranker_fusion():
-    module_path = Path(__file__).parents[2] / "tr_ars" / "ranker_fusion.py"
-    spec = importlib.util.spec_from_file_location("ranker_fusion", module_path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-ranker_fusion = load_ranker_fusion()
+from tr_ars import ranker_fusion
 
 
 def make_result(*ids):

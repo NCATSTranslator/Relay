@@ -128,15 +128,15 @@ def send_message(actor_dict, mesg_dict, timeout=300):
                     #no sense in processing something without results
                     if results is not None and len(results)>0:
                         mesg.result_count = len(rdata["message"]["results"])
-                        scorestat = utils.ScoreStatCalc(results)
+                        scorestat = utils.ScoreStatCalc(results, use_analysis_scores=True)
                         mesg.result_stat = scorestat
                         parent_pk = mesg.ref.id
                         parent = Message.objects.filter(pk=parent_pk)
                         message_to_merge=rdata
                         agent_name = str(mesg.actor.agent.name)
                         child_pk=str(mesg.pk)
-                        logger.info("Running pre_merge_process for agent %s with %s" % (agent_name, len(results)))
-                        utils.pre_merge_process(message_to_merge,child_pk, agent_name, inforesid)
+                        # pre_merge_process is intentionally not called here, to match the async callback
+                        # path in api.py, so the stored child response stays exactly as the ARA returned it.
                     #Whether we did any additional processing or not, we need to save what we have
                     mesg.code = status_code
                     mesg.status = status
@@ -188,32 +188,13 @@ def send_message(actor_dict, mesg_dict, timeout=300):
 
         agent_name = str(mesg.actor.agent.name)
         if mesg.code == 200 and results is not None and len(results)>0:
-            if "validate" in mesg.params.keys() and not mesg.params["validate"]:
-                valid = True
-            else:
-                utils.remove_phantom_support_graphs(message_to_merge)
-                valid = utils.validate(message_to_merge)
-            if valid:
-                if agent_name.startswith('ara-'):
-                    logger.info("pre async call for agent %s" % agent_name)
-                    # logging.debug("Merge starting for "+str(mesg.pk))
-                    # new_merged = utils.merge_received(parent_pk,message_to_merge['message'], agent_name)
-                    # logging.debug("Merge complete for "+str(new_merged.pk))
-                    # utils.post_process(new_merged.data,new_merged.pk, agent_name)
-                    # logging.debug("Post processing done for "+str(new_merged.pk))
-                    #parent = get_object_or_404(Message.objects.filter(pk=parent_pk))
-                    #logging.info(f'parent merged_versions_list before going into merge&post-process for pk: %s are %s' % (parent_pk,parent.merged_versions_list))
-                    #utils.merge_and_post_process(parent_pk,message_to_merge['message'],agent_name)
-                    #utils.merge_and_post_process(parent_pk,message_to_merge['message'],agent_name)
-                    utils.merge_and_post_process.apply_async((parent_pk,message_to_merge['message'],agent_name))
-                    logger.info("post async call for agent %s" % agent_name)
-            else:
-                logger.debug("Validation problem found for agent %s with pk %s" % (agent_name, str(mesg.ref_id)))
-                code = 422
-                status = 'E'
-                mesg.code = code
-                mesg.status = status
-                mesg.save()
+            # Skip validation until a TRAPI 2.0 validator is available.
+            if agent_name.startswith("ara-"):
+                logger.info("pre async call for agent %s", agent_name)
+                utils.merge_and_post_process.apply_async(
+                    (parent_pk, message_to_merge["message"], agent_name)
+                )
+                logger.info("post async call for agent %s", agent_name)
         else:
             logging.debug("Skipping merge and post for "+str(mesg.pk)+
                           " because the contributing message is in state: "+str(mesg.code))
@@ -228,24 +209,23 @@ def catch_timeout_async():
     max_time_pathfinder = now-timezone.timedelta(minutes=5)
 
     #retrieving last 15 min running records might become overwhelming, so we might need to refine this filter to grab records between 4 min< x < 15 min or have 2 sets (for standard/pathfinder) queires
-    messages = Message.objects.filter(timestamp__gt=time_threshold, status__in='R').values_list('actor','id','timestamp','updated_at','params')
+    messages = Message.objects.filter(timestamp__gt=time_threshold, status__in='R').values_list('actor__agent__name','id','timestamp','updated_at','params')
     for mesg in messages:
-        mpk=mesg[0]
+        agent_name = mesg[0]
         id = mesg[1]
-        actor = Agent.objects.get(pk=mpk)
         timestamp=mesg[2]
-        query_type=mesg[4]['query_type'] if actor.name != 'ars-ars-agent' else None
+        query_type=(mesg[4] or {}).get('query_type') if agent_name != 'ars-ars-agent' else None
 
-        logging.info(f'actor: {actor} id: {mesg[1]} timestamp: {mesg[2]} updated_at {mesg[3]} query_type {query_type}')
+        logging.info(f'agent: {agent_name} id: {mesg[1]} timestamp: {mesg[2]} updated_at {mesg[3]} query_type {query_type}')
         logging.info(f'max_time_pathfinder: {max_time_pathfinder} -- timestamp: {timestamp} -- max_time_merged: {max_time_merged} -- max_time: {max_time}')
 
         #exempting parents from timing out
-        if actor.name == 'ars-default-agent':
+        if agent_name == 'ars-default-agent':
             continue
 
-        elif actor.name == 'ars-ars-agent':
+        elif agent_name == 'ars-ars-agent':
             if timestamp < max_time_merged:
-                logging.info('merge_agent pk: %s has been running more than 8 min, setting its code to 598')
+                logging.info('merge_agent pk: %s has been running more than 8 min, setting its code to 598', id)
                 message = get_object_or_404(Message.objects.filter(pk=id))
                 message.code = 598
                 message.status = 'E'
@@ -255,7 +235,7 @@ def catch_timeout_async():
                 continue
         else:
             if query_type == 'standard' and timestamp < max_time:
-                logging.info(f'for actor: {actor.name}, and pk {str(id)} of query type: {query_type}, the status is still "Running" after 5 min, setting code to 598')
+                logging.info(f'for actor: {agent_name}, and pk {str(id)} of query type: {query_type}, the status is still "Running" after 5 min, setting code to 598')
                 message = get_object_or_404(Message.objects.filter(pk=id))
                 message.code = 598
                 message.status = 'E'
@@ -263,7 +243,7 @@ def catch_timeout_async():
                 message.save(update_fields=['status','code','updated_at'])
 
             elif query_type == 'pathfinder' and timestamp < max_time_pathfinder:
-                logging.info(f'for actor: {actor.name}, and pk {str(id)} of query type: {query_type},the status is still "Running" after 10 min, setting code to 598')
+                logging.info(f'for actor: {agent_name}, and pk {str(id)} of query type: {query_type},the status is still "Running" after 10 min, setting code to 598')
                 message = get_object_or_404(Message.objects.filter(pk=id))
                 message.code = 598
                 message.status = 'E'
