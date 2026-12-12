@@ -93,7 +93,7 @@ def message_post_save(sender, instance, **kwargs):
                     empty_merged_mesg= createMessage(get_ars_actor(),str(pmessage.pk))
                     empty_data = pmessage.decompress_dict()
                     empty_data['message']['results']=[]
-                    empty_data['message']['auxiliary_graphs']={}
+                    empty_data['message'].pop('auxiliary_graphs', None)
                     empty_data['message']['knowledge_graph']={}
                     empty_data['message']['knowledge_graph']['nodes']= {}
                     empty_data['message']['knowledge_graph']['edges']={}
