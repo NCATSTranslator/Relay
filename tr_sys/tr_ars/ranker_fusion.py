@@ -14,8 +14,9 @@ def _get_enabled():
 
 def _parse_ranker_weights():
     default_weights = {
+        "infores:shepherd-bte": 0.9,
         "infores:shepherd-aragorn": 0.9,
-        "infores:shepherd-arax": 0.1,
+        "infores:shepherd-arax": 0.1
     }
 
     try:
@@ -28,6 +29,7 @@ def _parse_ranker_weights():
         return {
             "infores:shepherd-aragorn": aragorn_weight,
             "infores:shepherd-arax": round(1.0 - aragorn_weight, 8),
+            "infores:shepherd-bte": aragorn_weight
         }
     
     except ValueError as e:
